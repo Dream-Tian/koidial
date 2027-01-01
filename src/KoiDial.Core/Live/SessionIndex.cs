@@ -35,6 +35,7 @@ internal sealed partial class SessionIndex : IDisposable
             var version = Convert.ToInt32(Scalar("PRAGMA user_version"));
             if (version > 1) throw new InvalidDataException("不支持的用量索引版本");
             if (version == 0) Initialize(store);
+            Execute("CREATE TABLE IF NOT EXISTS daily_peaks (day TEXT PRIMARY KEY, rows_json TEXT NOT NULL)");
             ReloadMetadata();
             _dataVersion = Convert.ToInt64(Scalar("PRAGMA data_version"));
         }
@@ -179,13 +180,15 @@ internal sealed partial class SessionIndex : IDisposable
             """, path);
     }
 
+    internal const int ParserRevision = 1;
+
     internal LogCheckpoint? IndexFile(HistoryFileCursor file, long created, LogCheckpoint? previous,
         LogFileReader reader, CancellationToken ct)
     {
         _transaction!.Save("single_file");
         try
         {
-            var next = reader.Read(file, created, previous, this, ct);
+            var next = reader.Read(file, created, previous, this, ct) with { ParserRevision = ParserRevision };
             Execute("INSERT OR REPLACE INTO files VALUES ($0,$1)", file.Path, JsonSerializer.Serialize(next));
             _transaction.Release("single_file");
             Checkpoints()[file.Path] = next;
@@ -347,15 +350,17 @@ internal sealed partial class SessionIndex : IDisposable
             ORDER BY e.ts, e.id
             """).Select(data => JsonSerializer.Deserialize<LiveResponse>(data)!).ToArray();
 
-    /// <summary>
-    /// 用一个数据库来源的完整快照替换它上次留下的事件（OpenCode 这类不在磁盘逐行追加的来源）。
-    /// 旧日期会标脏，让日报表按新快照重算。
-    /// </summary>
-    internal void ReplaceSourceEvents(string pathPrefix, IReadOnlyList<LiveResponse> responses)
+    // The active projection is rebuilt from the database snapshot; completed events that disappear
+    // move to an archive path which cannot match the real source files. Returning IDs replace the archive.
+    internal void ReplaceSourceEvents(string pathPrefix, IReadOnlyList<LiveResponse> responses, string? fixedPath = null)
     {
-        Execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT day FROM events WHERE kind=0 AND substr(path,1,length($0))=$0",
-            pathPrefix);
-        Execute("DELETE FROM events WHERE substr(path,1,length($0))=$0", pathPrefix);
+        var archive = "archive:" + pathPrefix;
+        var active = Strings("""
+            SELECT json_array(path,id,day,data) FROM events
+            WHERE kind=0 AND substr(path,1,length($0))=$0
+            """, pathPrefix).Select(json => JsonSerializer.Deserialize<string[]>(json)!).ToArray();
+        var byKey = active.GroupBy(row => row[1]).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         using var insert = Command(
             "INSERT OR REPLACE INTO events VALUES ($0,0,$1,$2,$3,$4)", "", "", 0L, "", "");
         foreach (var response in responses)
@@ -364,13 +369,32 @@ internal sealed partial class SessionIndex : IDisposable
             var day = DailyUsageTime.FormatDay(date);
             if (string.CompareOrdinal(day, _cutoff) < 0) continue;
             var key = _persistent ? LogFileReader.Hash(response.Key) : response.Key;
-            insert.Parameters[0].Value = response.AgentId;
+            if (!seen.Add(key)) continue;
+            var path = fixedPath ?? response.AgentId;
+            var data = JsonSerializer.Serialize(response with { Key = key });
+            if (byKey.TryGetValue(key, out var prior) && prior.Length == 1 &&
+                prior[0][0] == path && prior[0][2] == day && prior[0][3] == data)
+                continue; // No dirty day or peak recomputation for unchanged event data.
+            Execute("INSERT OR IGNORE INTO dirty SELECT day FROM events WHERE path=$0 AND kind=0 AND id=$1; DELETE FROM events WHERE path=$0 AND kind=0 AND id=$1", archive, key);
+            foreach (var row in prior ?? [])
+            {
+                Execute("INSERT OR IGNORE INTO dirty VALUES ($0); DELETE FROM events WHERE path=$1 AND kind=0 AND id=$2", row[2], row[0], key);
+            }
+            insert.Parameters[0].Value = path;
             insert.Parameters[1].Value = key;
             insert.Parameters[2].Value = response.EndMs;
             insert.Parameters[3].Value = day;
-            insert.Parameters[4].Value = JsonSerializer.Serialize(response with { Key = key });
+            insert.Parameters[4].Value = data;
             insert.ExecuteNonQuery();
+            if (_importedAt > 0 && response.EndMs <= _importedAt)
+                Execute("INSERT OR IGNORE INTO matched SELECT $0,$1,$2 WHERE EXISTS(SELECT 1 FROM legacy WHERE day=$1)", key,day,data);
             Execute("INSERT OR IGNORE INTO dirty VALUES ($0)", day);
         }
+        foreach (var row in active.Where(row => !seen.Contains(row[1])))
+        {
+            // Move vanished records to the history-only archive; the same contribution remains.
+            Execute("INSERT OR IGNORE INTO events SELECT $0,kind,id,ts,day,data FROM events WHERE path=$1 AND kind=0 AND id=$2; DELETE FROM events WHERE path=$1 AND kind=0 AND id=$2", archive, row[0], row[1]);
+        }
+
     }
 }

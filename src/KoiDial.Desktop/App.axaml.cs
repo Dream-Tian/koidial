@@ -37,8 +37,139 @@ public partial class App : Application
     private static UsageSyncViewState? _usageSyncState;
     // 仅在 UsageSyncGate 内使用，切换共享路径或关闭同步就释放旧目录的缓存。
     private static UsageSyncFolder? _syncFolder;
-    private static (WeakReference<HistoryReadResult> History, UsageSyncQuota Quota)? _capturedQuota;
+    private static (WeakReference<HistoryReadResult> History, UsageSyncQuota Quota, long AttributionRevision)? _capturedQuota;
     private static (long UpdatedAtMs, IReadOnlyList<HistoryPeakSpeedSample>? Peaks)? _capturedPeaks;
+
+    internal static CodexQuotaAttribution QuotaAttribution { get; } =
+        new(Path.Combine(SettingsStore.DataFolder, "codex-quota-attribution.json"));
+    private static readonly QuotaRuntime Quotas = new();
+    private static QuotaRuntimeSnapshot? _quotaSnapshot;
+    private static CrossAppSettings? _quotaSnapshotSettings;
+    private static readonly CancellationTokenSource QuotaLifetime = new();
+    private static DispatcherTimer? _quotaTimer;
+    private static bool _backgroundQuotaBusy;
+
+    private static bool SameQuotaSettings(CrossAppSettings a, CrossAppSettings b) =>
+        a.ChatGptQuotaEnabled == b.ChatGptQuotaEnabled &&
+        a.CodexLiveEnabled == b.CodexLiveEnabled &&
+        a.ChatGptBaseUrl == b.ChatGptBaseUrl && a.ApprovedChatGptOrigin == b.ApprovedChatGptOrigin &&
+        a.EffectiveProxyAddress == b.EffectiveProxyAddress &&
+        a.IsLiveSourceEnabled(LiveSources.ZCode) == b.IsLiveSourceEnabled(LiveSources.ZCode) &&
+        a.EffectiveCodingPlanAccounts.SequenceEqual(b.EffectiveCodingPlanAccounts);
+
+    internal static void ObserveQuotaAccount(CrossAppSettings settings)
+    {
+        var key = settings.ChatGptQuotaEnabled && settings.CodexLiveEnabled
+            ? ChatGptQuotaClient.CurrentAccountKey : null;
+        QuotaAttribution.Observe(key, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    }
+
+    internal static async Task<QuotaRuntimeSnapshot> ReadQuotaSnapshotAsync(CrossAppSettings settings, bool force,
+        CancellationToken ct, string? onlyAccount = null)
+    {
+        ObserveQuotaAccount(settings);
+        var snapshot = await Quotas.ReadAsync(settings, force, ct, onlyAccount);
+        if (ct.IsCancellationRequested || !SameQuotaSettings(settings, Settings))
+            throw new OperationCanceledException("Quota settings changed.");
+        ObserveQuotaAccount(Settings);
+        _quotaSnapshot = snapshot;
+        _quotaSnapshotSettings = settings;
+        return snapshot;
+    }
+
+    internal static WidgetChatGptQuotaSnapshot? CurrentWidgetQuota()
+    {
+        var current = Settings;
+        var old = _quotaSnapshotSettings;
+        var snapshot = _quotaSnapshot;
+        if (!current.ChatGptQuotaEnabled || old is null || !old.ChatGptQuotaEnabled ||
+            old.ChatGptBaseUrl != current.ChatGptBaseUrl ||
+            old.ApprovedChatGptOrigin != current.ApprovedChatGptOrigin ||
+            old.EffectiveProxyAddress != current.EffectiveProxyAddress ||
+            snapshot?.ChatGpt is not { } chat ||
+            chat is { LoggedIn: true } && chat.AccountKey != ChatGptQuotaClient.CurrentAccountKey) return null;
+        WidgetChatGptWindow? Window(ChatGptQuotaWindow? window) => window is null ? null :
+            new(window.UsedPercent, window.WindowSeconds, window.ResetAtUnixSeconds);
+        return new(chat.Message, chat.PlanName, Window(chat.Primary), Window(chat.Secondary),
+            snapshot.ChatGptCheckedAtUnixSeconds ?? 0);
+    }
+
+    internal static string CodingPlanStatus(string id)
+    {
+        var row = _quotaSnapshot?.CodingPlans.FirstOrDefault(p => p.AccountId == id);
+        return row is { Windows.Count: > 0 } ? $"已获取 {row.Windows.Count} 个额度窗口。" :
+            row?.Notice ?? "账号已保存，暂未获取有效额度。";
+    }
+
+    internal static async Task<string> RefreshCodingPlanAccountAsync(string id)
+    {
+        if (Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime)
+            return "账号已保存，仅在本机使用。";
+        try
+        {
+            var snapshot = await ReadQuotaSnapshotAsync(Settings, false, QuotaLifetime.Token, id);
+            var row = snapshot.CodingPlans.FirstOrDefault(p => p.AccountId == id);
+            return row is { Windows.Count: > 0 } ? $"已获取 {row.Windows.Count} 个额度窗口。" :
+                row?.Notice ?? "账号已保存，暂未获取有效额度。";
+        }
+        catch (OperationCanceledException) { return "查询设置已更改，请重试。"; }
+    }
+
+    internal static Task RefreshQuotaSettingsAsync(MainWindow? main)
+    {
+        if (main is not null) return main.RefreshAfterSettingsAsync(networkChanged: true);
+        if (Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime) return Task.CompletedTask;
+        _quotaSnapshot = null;
+        if (UsageHistory.CurrentSnapshot is { } usage)
+            PublishUsageWidgetStandalone(usage, true, UsageSyncState?.SourceWarning, WidgetKind.Quota);
+        return RefreshLightweightQuotaAsync(force: true);
+    }
+
+    private static void StartBackgroundQuota()
+    {
+        if (_quotaTimer is not null) return;
+        _quotaTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        _quotaTimer.Tick += async (_, _) =>
+        {
+            if (IsExiting) return;
+            var main = (Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
+            if (Settings.RefreshOnlyWhenVisible && main?.IsVisible != true)
+            {
+                QuotaAttribution.Observe(null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                return;
+            }
+            ObserveQuotaAccount(Settings);
+            if (main is null) await RefreshLightweightQuotaAsync();
+        };
+        _quotaTimer.Start();
+        if (Settings.LightweightMode && !Settings.RefreshOnlyWhenVisible) _ = RefreshLightweightQuotaAsync(force: true);
+    }
+
+    private static async Task RefreshLightweightQuotaAsync(bool force = false)
+    {
+        if (_backgroundQuotaBusy || IsExiting || !force && Settings.RefreshOnlyWhenVisible) return;
+        if (Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime { MainWindow: null }) return;
+        _backgroundQuotaBusy = true;
+        try
+        {
+            await ReadQuotaSnapshotAsync(Settings, force, QuotaLifetime.Token);
+            if (Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime { MainWindow: null })
+            {
+                var usage = UsageHistory.CurrentSnapshot ?? await UsageHistory.LoadAsync();
+                PublishUsageWidgetStandalone(usage, force, UsageSyncState?.SourceWarning, WidgetKind.Quota);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception e) when (e is not OutOfMemoryException) { Trace.WriteLine($"背景配额检查失败 {e.GetType().Name}"); }
+        finally { _backgroundQuotaBusy = false; }
+    }
+
+    internal static bool TrySaveSettings(CrossAppSettings candidate)
+    {
+        if (!SettingsStore.Save(candidate)) return false;
+        Settings = candidate;
+        return true;
+    }
 
     public static string LocalDeviceId => LocalDeviceIdValue;
 
@@ -147,6 +278,8 @@ public partial class App : Application
             {
                 if (UsageSyncState is { Enabled: true } state)
                     SyncCheckpoint.Save(state.FolderPath, state.LocalDeviceId, state.LastSuccessfulAtMs, flush: true);
+                _quotaTimer?.Stop();
+                QuotaLifetime.Cancel();
                 HistoryReader.LogsChanged -= ScheduleLogUpdate;
                 HistoryReader.Dispose();
             };
@@ -262,6 +395,11 @@ public partial class App : Application
         }
 
         base.OnFrameworkInitializationCompleted();
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime)
+        {
+            StartBackgroundQuota();
+            if (Settings.LightweightMode) { StartUsageHistoryBackfill(retry: true); StartUpdateCheck(); }
+        }
     }
 
     /// <summary>
@@ -313,8 +451,7 @@ public partial class App : Application
             var result = await UpdateService.CheckAsync(settings.ManifestUrl).ConfigureAwait(false);
             Dispatcher.UIThread.Post(() =>
             {
-                Settings = Settings with { UpdateLastCheckedUtc = DateTimeOffset.UtcNow };
-                SettingsStore.Save(Settings);
+                TrySaveSettings(Settings with { UpdateLastCheckedUtc = DateTimeOffset.UtcNow });
                 if (!Settings.AutoUpdateCheck || !result.IsNewer) return;
                 ShowSettings("About");
                 _settingsWindow?.ShowUpdateAvailable(result.Manifest);
@@ -361,7 +498,7 @@ public partial class App : Application
     /// 这里直接从新汇总发布同一份小组件快照，避免轻量模式下小组件永远停在进入前的数据。
     /// </summary>
     private static void PublishUsageWidgetStandalone(
-        DailyUsageSnapshot snapshot, bool reloadWidget, string? sourceWarning)
+        DailyUsageSnapshot snapshot, bool reloadWidget, string? sourceWarning, WidgetKind kind = WidgetKind.Usage)
     {
         if (!OperatingSystem.IsMacOS())
         {
@@ -383,8 +520,8 @@ public partial class App : Application
             now,
             lastGood,
             sourceWarning is not null,
-            latest?.ChatGptQuota);
-        MacWidgetSnapshotPublisher.Publish(widget, WidgetKind.Usage, reloadWidget);
+            CurrentWidgetQuota());
+        MacWidgetSnapshotPublisher.Publish(widget, kind, reloadWidget);
     }
 
     /// <summary>后台回填 / 定时刷新用：失败只写 Trace，不能从定时器里抛出去。</summary>
@@ -464,6 +601,8 @@ public partial class App : Application
                 localSnapshot.UpdatedAtMs,
                 offset,
                 localSnapshot.Rows);
+            var peaks = await CaptureUsageSyncPeaksAsync(localSnapshot).ConfigureAwait(false);
+            if (peaks is not null) localView = localView with { Peaks = peaks };
             var folder = settings.NormalizedUsageSyncFolder;
             var prior = UsageSyncState;
             if (syncOnly) sourceWarning = prior?.SourceWarning;
@@ -471,7 +610,6 @@ public partial class App : Application
             {
                 _syncFolder = null;
                 _capturedQuota = null;
-                _capturedPeaks = null;
                 var localOnly = new UsageSyncViewState(
                     false, folder, localId, localName, new[] { localView }, true, null,
                     Array.Empty<string>(), 0, 0) { SourceWarning = sourceWarning };
@@ -490,9 +628,6 @@ public partial class App : Application
                 if (settings.ChatGptQuotaEnabled && settings.CodexLiveEnabled)
                     quota = await CaptureUsageSyncQuotaAsync(nowMs).ConfigureAwait(false);
                 else _capturedQuota = null;
-                var peaks = await CaptureUsageSyncPeaksAsync(snapshot).ConfigureAwait(false);
-                if (peaks is not null) localView = localView with { Peaks = peaks };
-
                 var result = await Task.Run(() =>
                 {
                     if (recheck) syncFolder.InvalidateCache();
@@ -583,9 +718,8 @@ public partial class App : Application
         if (first is null || last is null) return null;
         try
         {
-            var responses = await HistoryReader.ReadHistoricalResponsesAsync().ConfigureAwait(false);
-            var samples = HistoryPeakSpeedReader.ComputeDaily(responses, first.Value, last.Value)
-                .Where(sample => days.Contains(sample.Day))
+            var allSamples = await HistoryReader.ReadDailyPeakSamplesAsync().ConfigureAwait(false);
+            var samples = allSamples.Where(sample => days.Contains(sample.Day))
                 .ToArray();
             IReadOnlyList<HistoryPeakSpeedSample>? result = samples.Length > 0 ? samples : null;
             _capturedPeaks = (snapshot.UpdatedAtMs, result);
@@ -615,14 +749,18 @@ public partial class App : Application
             var history = await HistoryReader.ReadCodexQuotaHistoryAsync(nowMs).ConfigureAwait(false);
             if (!Settings.ChatGptQuotaEnabled || !Settings.CodexLiveEnabled
                 || ChatGptQuotaClient.CurrentAccountKey != accountKey) return null;
-            if (_capturedQuota is { } cached && cached.Quota.AccountKey == accountKey
+            var revision = QuotaAttribution.Version;
+            if (_capturedQuota is { } cached && cached.Quota.AccountKey == accountKey &&
+                cached.AttributionRevision == revision
                 && cached.History.TryGetTarget(out var prior) && ReferenceEquals(prior, history))
                 return cached.Quota;
 
-            var quota = UsageSyncQuotaData.Capture(accountKey, history.Responses, history.QuotaObservations);
-            _capturedQuota = quota is not null
+            var attributed = QuotaAttribution.Filter(accountKey, history, nowMs);
+            var captured = UsageSyncQuotaData.Capture(accountKey, attributed.Responses, attributed.QuotaObservations);
+            var quota = captured is null ? null : captured with { AttributionVersion = 1 };
+            _capturedQuota = quota is not null && QuotaAttribution.Version == revision
                 && history.Responses.Count + history.QuotaObservations.Count <= UsageSyncQuotaData.MaxCachedEvents
-                ? (new WeakReference<HistoryReadResult>(history), quota) : null;
+                ? (new WeakReference<HistoryReadResult>(history), quota, revision) : null;
             return quota;
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
@@ -1031,8 +1169,11 @@ public partial class App : Application
         // 从轻量模式打开主窗口会退出轻量模式；下次普通启动也会恢复成完整窗口。
         if (Settings.LightweightMode)
         {
-            Settings = Settings with { LightweightMode = false };
-            SettingsStore.Save(Settings);
+            if (!TrySaveSettings(Settings with { LightweightMode = false }))
+            {
+                _trayMenu?.SyncModeSwitches();
+                return;
+            }
             _trayMenu?.SyncModeSwitches();
             SyncSettingsWindow();
         }
@@ -1235,11 +1376,13 @@ public partial class App : Application
 
         if (Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
         {
-            Settings = Settings with { LightweightMode = true };
-            SettingsStore.Save(Settings);
+            TrySaveSettings(Settings with { LightweightMode = true });
             _trayMenu?.SyncModeSwitches();
             return;
         }
+
+        var lightweight = Settings with { LightweightMode = true };
+        if (!SettingsStore.Save(lightweight)) { _trayMenu?.SyncModeSwitches(); return; }
 
         // 轻量模式只驻留托盘：其他窗口也收起，主窗口直接销毁（不是隐藏），下次打开时重建。
         // 先收窗口再改设置，设置窗口的关闭回调才不会把这次模式切换当成普通设置变更。
@@ -1255,9 +1398,9 @@ public partial class App : Application
             main.CloseForLightweight();
         }
 
-        Settings = Settings with { LightweightMode = true };
-        SettingsStore.Save(Settings);
+        Settings = lightweight;
         _trayMenu?.SyncModeSwitches();
+        if (!Settings.RefreshOnlyWhenVisible) _ = RefreshLightweightQuotaAsync();
         SyncActivationPolicySoon();
     }
 

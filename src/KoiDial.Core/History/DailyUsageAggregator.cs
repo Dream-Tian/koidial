@@ -27,7 +27,7 @@ public static class DailyUsageAggregator
         ArgumentNullException.ThrowIfNull(responses);
         priceTable ??= PriceTable.Bundled;
 
-        var builders = new Dictionary<(DateOnly Day, string SourceId, string Model), Builder>();
+        var builders = new Dictionary<(DateOnly Day, string SourceId, string Model, string? ProviderId), Builder>();
         foreach (var response in responses)
         {
             if (!DailyUsageTime.TryLocalDay(response.EndMs, out var day))
@@ -38,7 +38,7 @@ public static class DailyUsageAggregator
 
             var sourceId = (response.SourceId ?? string.Empty).Trim();
             var model = (response.Model ?? string.Empty).Trim();
-            var key = (day, sourceId, model);
+            var key = (day, sourceId, model, ProviderMetadata.Normalize(response.ProviderId));
             if (!builders.TryGetValue(key, out var builder))
             {
                 builder = new Builder();
@@ -54,7 +54,7 @@ public static class DailyUsageAggregator
             rows.Add(pair.Value.ToRow(
                 DailyUsageTime.FormatDay(pair.Key.Day),
                 pair.Key.SourceId,
-                pair.Key.Model));
+                pair.Key.Model) with { ProviderId = pair.Key.ProviderId });
         }
 
         rows.Sort(static (left, right) =>
@@ -66,7 +66,9 @@ public static class DailyUsageAggregator
             }
 
             var bySource = string.CompareOrdinal(left.SourceId, right.SourceId);
-            return bySource != 0 ? bySource : string.CompareOrdinal(left.Model, right.Model);
+            if (bySource != 0) return bySource;
+            var byModel = string.CompareOrdinal(left.Model, right.Model);
+            return byModel != 0 ? byModel : string.CompareOrdinal(left.ProviderId, right.ProviderId);
         });
         return rows;
     }

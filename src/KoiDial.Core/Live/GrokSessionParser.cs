@@ -243,7 +243,7 @@ internal sealed class GrokSessionParser : ILiveSessionParser
                 ? time - duration
                 : null;
             var response = new LiveResponse(key, LiveSources.Grok, _agentId, _sessionId, model, start, time,
-                tokens.Input, tokens.Cached, tokens.Write, tokens.Output, tokens.Reasoning, null, true);
+                tokens.Input, tokens.Cached, tokens.Write, tokens.Output, tokens.Reasoning, null, true) { ProviderId = ProviderMetadata.Read(update) ?? ProviderMetadata.Read(meta), FastMode = ProviderMetadata.Fast(update) ?? ProviderMetadata.Fast(meta) };
 
             _recentByKey.TryGetValue(key, out var previous);
             if (previous is not null && previous == response) continue;

@@ -17,6 +17,13 @@ public sealed record UpdateManifest(
 /// </summary>
 public static class UpdateManifestParser
 {
+    public const int MaxManifestBytes = 1024 * 1024;
+    public const long MaxPackageBytes = 1024L * 1024 * 1024;
+    public static bool IsAllowedUrl(Uri uri) => uri.IsAbsoluteUri && string.IsNullOrEmpty(uri.UserInfo) &&
+        (uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback));
+    public static bool TryGetAllowedUri(string? text, out Uri? uri) =>
+        Uri.TryCreate(text, UriKind.Absolute, out uri) && IsAllowedUrl(uri);
+
     public const string MacOsArm64 = "macos-arm64";
     public const string MacOsX64 = "macos-x64";
     public const string WindowsX64 = "windows-x64";
@@ -50,7 +57,7 @@ public static class UpdateManifestParser
 
     public static UpdateManifest? Parse(string json, string platformKey)
     {
-        if (string.IsNullOrWhiteSpace(json) || string.IsNullOrWhiteSpace(platformKey))
+        if (string.IsNullOrWhiteSpace(json) || System.Text.Encoding.UTF8.GetByteCount(json) > MaxManifestBytes || string.IsNullOrWhiteSpace(platformKey))
         {
             return null;
         }
@@ -85,8 +92,7 @@ public static class UpdateManifestParser
             }
 
             var url = ReadString(asset, "url")?.Trim();
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
-                || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+            if (!TryGetAllowedUri(url, out var uri))
             {
                 return null;
             }
@@ -99,7 +105,7 @@ public static class UpdateManifestParser
             {
                 if (sizeElement.ValueKind != JsonValueKind.Number
                     || !sizeElement.TryGetInt64(out size)
-                    || size < 0)
+                    || size < 0 || size > MaxPackageBytes)
                 {
                     return null;
                 }
@@ -109,7 +115,7 @@ public static class UpdateManifestParser
                 versionText,
                 version,
                 ReadString(root, "notes")?.Trim() ?? string.Empty,
-                new UpdateAsset(uri.AbsoluteUri, sha256, size));
+                new UpdateAsset(uri!.AbsoluteUri, sha256, size));
         }
         catch (JsonException)
         {

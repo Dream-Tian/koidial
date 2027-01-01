@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using KoiDial.History;
 using KoiDial.Live;
+using KoiDial.Platform;
 
 namespace KoiDial.Settings;
 
@@ -39,8 +40,14 @@ public sealed record CrossAppSettings(
     string ChatGptBaseUrl = "",
     string ApprovedChatGptOrigin = "",
     bool ChatGptQuotaEnabled = true,
-    bool LightweightMode = false)
+    bool LightweightMode = false,
+    IReadOnlyList<string>? CodingPlanProviders = null,
+    IReadOnlyList<CodingPlanAccount>? CodingPlanAccounts = null,
+    IReadOnlyList<string>? PendingCodingPlanCleanup = null)
 {
+    public IReadOnlyList<CodingPlanAccount> EffectiveCodingPlanAccounts =>
+        CodingPlanAccount.Normalize(CodingPlanAccounts, CodingPlanProviders);
+
     /// <summary>贴边设置是否启用；none 表示窗口可以自由摆放。</summary>
     public bool HasWindowCorner => WindowCorner is not "none";
 
@@ -197,11 +204,16 @@ public sealed class CrossSettingsStore
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var folder = dataFolder is null ? AppDataPaths.Current : Path.GetFullPath(dataFolder);
         var legacy = Path.Combine(local, "TokenFloatCross", "app-settings.json");
-        Directory.CreateDirectory(folder);
         var settingsPath = Path.Combine(folder, "app-settings.json");
-        if (dataFolder is null && !File.Exists(settingsPath) && File.Exists(legacy))
+        try
         {
-            File.Copy(legacy, settingsPath);
+            Directory.CreateDirectory(folder);
+            if (dataFolder is null && !File.Exists(settingsPath) && File.Exists(legacy))
+                File.Copy(legacy, settingsPath);
+        }
+        catch (Exception ex) when (IsStorageException(ex))
+        {
+            LastLoadWarning = "设置目录暂不可访问。";
         }
 
         _path = settingsPath;
@@ -210,6 +222,10 @@ public sealed class CrossSettingsStore
     }
 
     public string DataFolder { get; }
+    public string? LastSaveError { get; private set; }
+    public string? LastLoadWarning { get; private set; }
+    private readonly object _settingsGate = new();
+    private string BackupPath => _path + ".bak";
 
     /// <summary>最近一次自动检测的完整结果，供设置页显示安装 / 数据路径。</summary>
     public IReadOnlyList<LiveSourceDetection> LastDetection { get; private set; } = [];
@@ -226,31 +242,52 @@ public sealed class CrossSettingsStore
 
     public CrossAppSettings Load()
     {
-        try
+        lock (_settingsGate)
         {
-            CrossAppSettings settings;
-            if (!File.Exists(_path))
+            LastLoadWarning = null;
+            try
             {
-                settings = ImportTokenFloatSettings() ?? new CrossAppSettings();
+                if (!Directory.Exists(DataFolder)) throw new IOException("Settings directory unavailable");
+                if (File.Exists(_path)) return ApplyDetection(ReadSettings(_path));
+                if (File.Exists(BackupPath)) throw new IOException("Missing settings");
+                return ApplyDetection(ImportTokenFloatSettings() ?? new CrossAppSettings());
             }
-            else
+            catch (Exception ex) when (IsStorageException(ex))
             {
-                var json = File.ReadAllText(_path);
-                var stored = JsonSerializer.Deserialize<StoredSettings>(json);
-                settings = stored is null
-                    ? ImportTokenFloatSettings() ?? new CrossAppSettings()
-                    : FromStored(stored);
+                LastLoadWarning = "设置文件不可读取，已尝试从备份恢复。";
+                try { return ApplyDetection(ReadSettings(BackupPath)); }
+                catch (Exception backupError) when (IsStorageException(backupError))
+                {
+                    LastLoadWarning = "设置文件及备份不可读取，暂时使用默认设置。";
+                    return ApplyDetection(new CrossAppSettings());
+                }
             }
-
-            return ApplyDetection(settings);
-        }
-        catch (Exception exception) when (exception is IOException or JsonException)
-        {
-            return ApplyDetection(new CrossAppSettings());
         }
     }
 
-    public void Save(CrossAppSettings settings)
+    private static CrossAppSettings ReadSettings(string path) => FromStored(
+        JsonSerializer.Deserialize<StoredSettings>(File.ReadAllText(path)) ??
+        throw new JsonException("Empty settings"));
+
+    private static bool IsStorageException(Exception error) =>
+        error is IOException or UnauthorizedAccessException or NotSupportedException or JsonException;
+
+    public bool Save(CrossAppSettings settings)
+    {
+        lock (_settingsGate)
+        {
+            LastSaveError = null;
+            try { SaveCore(settings); return true; }
+            catch (Exception ex) when (IsStorageException(ex))
+            {
+                LastSaveError = "设置未能写入磁盘，原设置仍保留。请检查权限和磁盘空间后重试。";
+                Trace.WriteLine($"KoiDial settings save failed: {ex.GetType().Name}");
+                return false;
+            }
+        }
+    }
+
+    private void SaveCore(CrossAppSettings settings)
     {
         var stored = new StoredSettings
         {
@@ -286,19 +323,41 @@ public sealed class CrossSettingsStore
             LocalProxyAddress = settings.LocalProxyAddress?.Trim() ?? string.Empty,
             ChatGptBaseUrl = settings.ChatGptBaseUrl?.Trim() ?? string.Empty,
             ApprovedChatGptOrigin = settings.ApprovedChatGptOrigin,
-            ChatGptQuotaEnabled = settings.ChatGptQuotaEnabled
+            ChatGptQuotaEnabled = settings.ChatGptQuotaEnabled,
+            CodingPlanProviders = settings.EffectiveCodingPlanAccounts.Where(a => a.Id == a.ProviderId).Select(a => a.ProviderId).ToArray(),
+            CodingPlanAccounts = settings.EffectiveCodingPlanAccounts.ToArray(),
+            PendingCodingPlanCleanup = NormalizeCleanup(settings.PendingCodingPlanCleanup)
         };
-        // 写盘失败（目录只读、磁盘满、被安全软件挡住）不该让整个应用崩掉：
-        // 内存里的设置照样生效，只是这次没落盘。
+        Directory.CreateDirectory(DataFolder);
+        var temp = _path + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
-            File.WriteAllText(_path, JsonSerializer.Serialize(stored, new JsonSerializerOptions { WriteIndented = true }));
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var stream = new FileStream(temp, options))
+            {
+                JsonSerializer.Serialize(stream, stored, new JsonSerializerOptions { WriteIndented = true });
+                stream.Flush(flushToDisk: true);
+            }
+            // A corrupt primary must not replace the last readable backup.
+            var valid = false;
+            if (File.Exists(_path))
+            {
+                try { _ = ReadSettings(_path); valid = true; }
+                catch (Exception ex) when (ex is JsonException) { }
+            }
+            if (valid) File.Replace(temp, _path, BackupPath);
+            else File.Move(temp, _path, overwrite: true);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
+        finally
         {
-            Trace.WriteLine($"KoiDial settings save failed: {exception.GetType().Name}: {exception.Message}");
+            try { File.Delete(temp); }
+            catch (Exception ex) when (IsStorageException(ex)) { }
         }
     }
+
+    private static string[]? NormalizeCleanup(IEnumerable<string>? ids) =>
+        ids?.Where(CodingPlanAccount.IsCredentialId).Distinct(StringComparer.Ordinal).ToArray();
 
     /// <summary>
     /// 读取已安装的 Windows 版 TokenFloat 配置，沿用窗口和外观偏好。
@@ -369,7 +428,10 @@ public sealed class CrossSettingsStore
         stored.ChatGptBaseUrl?.Trim() ?? string.Empty,
         stored.ApprovedChatGptOrigin ?? string.Empty,
         stored.ChatGptQuotaEnabled,
-        stored.LightweightMode);
+        stored.LightweightMode,
+        stored.CodingPlanProviders,
+        CodingPlanAccount.Normalize(stored.CodingPlanAccounts, stored.CodingPlanProviders),
+        NormalizeCleanup(stored.PendingCodingPlanCleanup));
 
     private static string[]? NormalizeSourceIds(IEnumerable<string>? ids)
     {
@@ -470,6 +532,9 @@ public sealed class CrossSettingsStore
         public string? ApprovedChatGptOrigin { get; set; }
 
         public bool ChatGptQuotaEnabled { get; set; } = true;
+        public string[]? CodingPlanProviders { get; set; }
+        public CodingPlanAccount[]? CodingPlanAccounts { get; set; }
+        public string[]? PendingCodingPlanCleanup { get; set; }
     }
 
     /// <summary>

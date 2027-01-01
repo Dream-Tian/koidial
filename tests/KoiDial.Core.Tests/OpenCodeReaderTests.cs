@@ -302,11 +302,12 @@ public class OpenCodeReaderTests
         Assert.Equal(1, Assert.Single(recovered.Rows).Requests);
         Assert.Single((await reopened.ReadLiveAsync(home.Now + 2, Only)).Agents);
 
-        // 支持的结构中消息确实清空，完整快照依然替换原有贡献。
+        // 已删除的消息不再出现在实时投影，但历史统计应继续保存。
         using (var db = Open(home)) Exec(db, "DELETE FROM session_message");
         File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
         var empty = await reloaded.RefreshAsync(Only, 0);
         Assert.Null(empty.SourceWarning);
-        Assert.Empty(empty.Rows);
+        Assert.Equal(1, Assert.Single(empty.Rows).Requests);
+        Assert.Empty((await reopened.ReadLiveAsync(home.Now + 3, Only)).Responses);
     }
 }

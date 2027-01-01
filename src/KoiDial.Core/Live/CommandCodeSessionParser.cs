@@ -237,6 +237,13 @@ internal sealed class CommandCodeSessionParser : ILiveSessionParser
                         Model = model ?? previous.Model,
                         Final = true
                     };
+                response = response with
+                {
+                    ProviderId = ProviderMetadata.Read(root) ?? ProviderMetadata.Read(message) ?? response.ProviderId,
+                    FastMode = ProviderMetadata.Fast(root) ?? ProviderMetadata.Fast(message) ?? response.FastMode,
+                    CacheWrite1hInputTokens = Math.Min(response.CacheWriteInputTokens,
+                        Math.Max(response.CacheWrite1hInputTokens, ProviderMetadata.CacheWrite1h(usage)))
+                };
                 if (response.Model is not null) _model = response.Model;
                 if (previous is null)
                 {

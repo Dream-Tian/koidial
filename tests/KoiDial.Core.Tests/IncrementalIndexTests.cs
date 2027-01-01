@@ -20,6 +20,58 @@ public sealed class IncrementalIndexTests : IDisposable
     public void Dispose() => _home.Dispose();
 
     [Fact]
+    public async Task Old_parser_checkpoint_rebuilds_existing_file_once_without_forgetting_deleted_history()
+    {
+        _home.WriteCodex("sessions/kept.jsonl", [Usage("kept",15)]);
+        var removed = _home.WriteCodex("sessions/removed.jsonl",[Usage("removed",25)]);
+        using (var first = Reader()) await History(first).RefreshAsync(true,false,0);
+        File.Delete(removed);
+        using (var db = new SqliteConnection($"Data Source={Path.ChangeExtension(Store, ".sqlite3")};Pooling=False"))
+        {
+            db.Open();
+            using var command = db.CreateCommand();
+            command.CommandText = "UPDATE files SET checkpoint=json_remove(checkpoint,'$.ParserRevision')";
+            command.ExecuteNonQuery();
+        }
+        using (var migrated = Reader())
+        {
+            var history = History(migrated);
+            Assert.Equal(40,(await history.RefreshAsync(true,false,0)).Rows.Sum(r=>r.OutputTokens));
+            Assert.Equal(1,migrated.LastRead.RebuiltFiles);
+        }
+        using var restarted=Reader();
+        Assert.Equal(40,(await History(restarted).RefreshAsync(true,false,0)).Rows.Sum(r=>r.OutputTokens));
+        Assert.Equal(0,restarted.LastRead.RebuiltFiles);
+    }
+
+    [Fact]
+    public async Task New_price_revision_reprices_archived_events_without_source_files()
+    {
+        var path = _home.WriteCodex("sessions/price.jsonl", [
+            LiveTestHome.CodexMeta(T,"thread"),
+            LiveTestHome.CodexModernUsage(T+1000,"price","thread","gpt-6.2-sol",10,100)]);
+        long oldCost;
+        using (var first = Reader())
+        {
+            var result = await History(first).RefreshAsync(true,false,0);
+            oldCost = Assert.Single(result.Rows).CostMicroUsd;
+            Assert.True(oldCost > 0);
+        }
+        File.Delete(path);
+        using var stream = typeof(KoiDial.Pricing.PriceTable).Assembly.GetManifestResourceStream(KoiDial.Pricing.PriceTable.BundledResourceName)!;
+        var document = System.Text.Json.Nodes.JsonNode.Parse(stream)!;
+        document["version"] = KoiDial.Pricing.PriceTable.Bundled.Version + 1;
+        var row = document["models"]!.AsArray().Single(node => (string?)node!["id"] == "gpt-6.2-sol");
+        row!["prices"]!["output"] = 20;
+        var revised = KoiDial.Pricing.PriceTable.Parse(document.ToJsonString());
+        using var reader = Reader();
+        var history = new DailyUsageHistory(Store,reader,revised,() => _home.Now);
+        var updated = await history.RefreshAsync(true,false,0);
+        Assert.True(Assert.Single(updated.Rows).CostMicroUsd > oldCost);
+        Assert.Equal(0,reader.LastRead.ContentBytes);
+    }
+
+    [Fact]
     public async Task Old_subagent_checkpoints_recover_parent_links_once_without_rebuilding_the_parent()
     {
         _home.WriteCodex("sessions/main.jsonl", [LiveTestHome.CodexMeta(T, "thread"), Usage("parent", 25)]);

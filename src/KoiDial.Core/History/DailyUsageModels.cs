@@ -27,6 +27,10 @@ public sealed record DailyUsageRow(
     [property: JsonPropertyName("cost_micro_usd")] long CostMicroUsd,
     [property: JsonPropertyName("unpriced_requests")] long UnpricedRequests)
 {
+    [JsonPropertyName("provider_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ProviderId { get; init; }
+
     /// <summary>与「平均速度」相同的口径：Σ measured output ÷ Σ measured duration；没有测速数据时为 null。</summary>
     [JsonIgnore]
     public double? AverageSpeed => MeasuredMs > 0 ? MeasuredOutputTokens * 1000d / MeasuredMs : null;

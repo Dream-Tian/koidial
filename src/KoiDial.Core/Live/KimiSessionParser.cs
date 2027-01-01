@@ -348,7 +348,13 @@ internal sealed class KimiSessionParser : ILiveSessionParser
         if (start is null && duration is { } d && d >= 0 && d <= end) start = end - d;
 
         var response = new LiveResponse(key, LiveSources.Kimi, _agentId, _sessionId, _model, start, end,
-            usage.Input, usage.Cached, usage.Write, usage.Output, usage.Reasoning, null, true);
+            usage.Input, usage.Cached, usage.Write, usage.Output, usage.Reasoning, null, true)
+        {
+            ProviderId = ProviderMetadata.Read(carrier) ?? ProviderMetadata.Read(meta) ?? ProviderMetadata.Read(source) ?? timed?.ProviderId,
+            FastMode = ProviderMetadata.Fast(carrier) ?? ProviderMetadata.Fast(meta) ?? timed?.FastMode,
+            CacheWrite1hInputTokens = Math.Min(usage.Write, Math.Max(timed?.CacheWrite1hInputTokens ?? 0,
+                ProviderMetadata.CacheWrite1h(LiveJson.TryObject(usageElement, "raw", out var raw) ? raw : usageElement)))
+        };
 
         if (timed is null || timed != response)
         {

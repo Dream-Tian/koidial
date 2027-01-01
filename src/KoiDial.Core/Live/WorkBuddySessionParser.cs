@@ -203,7 +203,7 @@ internal sealed class WorkBuddySessionParser : ILiveSessionParser
 
         if ((tokens.Input > 0 || tokens.Output > 0) && provider.ValueKind == JsonValueKind.Object)
         {
-            Upsert(key, model, tokens, measuredStart, measuredFirst, ts, emit);
+            Upsert(key, model, tokens, measuredStart, measuredFirst, ts, provider, emit);
         }
 
         if (type == "model-usage")
@@ -235,7 +235,7 @@ internal sealed class WorkBuddySessionParser : ILiveSessionParser
         }
     }
 
-    private void Upsert(string key, string? model, Tokens tokens, long? measuredStart, long? measuredFirst, long ts,
+    private void Upsert(string key, string? model, Tokens tokens, long? measuredStart, long? measuredFirst, long ts, JsonElement provider,
         Action<LiveResponse> emit)
     {
         _recentByKey.TryGetValue(key, out var previous);
@@ -266,6 +266,14 @@ internal sealed class WorkBuddySessionParser : ILiveSessionParser
             _pendingStartMs = null;
         }
 
+        var rawUsage = LiveJson.TryObject(provider, "rawUsage", out var raw) ? raw : default;
+        response = response with
+        {
+            ProviderId = ProviderMetadata.Read(provider) ?? response.ProviderId,
+            FastMode = ProviderMetadata.Fast(provider) ?? ProviderMetadata.Fast(rawUsage) ?? response.FastMode,
+            CacheWrite1hInputTokens = Math.Min(response.CacheWriteInputTokens,
+                Math.Max(response.CacheWrite1hInputTokens, ProviderMetadata.CacheWrite1h(rawUsage)))
+        };
         if (response.Model is not null) _model = response.Model;
         if (previous is not null && response == previous) return;
         Remember(response);

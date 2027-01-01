@@ -30,7 +30,7 @@ public static class DailyUsageMerger
                 continue;
             }
 
-            merged[new RowKey(row.Day, row.SourceId, row.Model)] = row;
+            merged[new RowKey(row.Day, row.SourceId, row.Model, row.ProviderId)] = row;
         }
 
         foreach (var row in fresh)
@@ -40,7 +40,7 @@ public static class DailyUsageMerger
                 continue;
             }
 
-            var key = new RowKey(row.Day, row.SourceId, row.Model);
+            var key = new RowKey(row.Day, row.SourceId, row.Model, row.ProviderId);
             merged[key] = merged.TryGetValue(key, out var old) ? MergeRow(old, row) : row;
         }
 
@@ -54,7 +54,9 @@ public static class DailyUsageMerger
             }
 
             var bySource = string.CompareOrdinal(left.SourceId, right.SourceId);
-            return bySource != 0 ? bySource : string.CompareOrdinal(left.Model, right.Model);
+            if (bySource != 0) return bySource;
+            var byModel = string.CompareOrdinal(left.Model, right.Model);
+            return byModel != 0 ? byModel : string.CompareOrdinal(left.ProviderId, right.ProviderId);
         });
         return rows;
     }
@@ -63,5 +65,5 @@ public static class DailyUsageMerger
     public static DailyUsageRow MergeRow(DailyUsageRow stored, DailyUsageRow fresh) =>
         Math.Max(0, fresh.Requests) >= Math.Max(0, stored.Requests) ? fresh : stored;
 
-    private readonly record struct RowKey(string Day, string SourceId, string Model);
+    private readonly record struct RowKey(string Day, string SourceId, string Model, string? ProviderId);
 }

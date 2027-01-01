@@ -126,4 +126,45 @@ public sealed class HistoryPeakSpeedTests
             normalized[1]);
         Assert.Null(HistoryPeakSpeedData.Normalize([]));
     }
+    [Fact]
+    public void Supplier_peaks_measure_known_routes_across_sources_and_respect_source_filter()
+    {
+        var day = new DateOnly(2026, 12, 20);
+        var noon = LocalNoon(day);
+        LiveResponse[] responses =
+        [
+            Response("a", "dsh", "m", noon, noon + 3000, 600) with { ProviderId = " OpenAI " },
+            Response("b", "codex", "m", noon, noon + 3000, 900) with { ProviderId = "openai" },
+            Response("c", "dsh", "m", noon, noon + 3000, 300) with { ProviderId = "anthropic" },
+            Response("d", "dsh", "m", noon, noon + 3000, 9000),
+            Response("e", "dsh", "m", noon, noon + 3000, 9000) with { ProviderId = "unknown" },
+            Response("f", "dsh", "m", noon, noon + 3000, 9000) with { ProviderId = "https://invalid.test" }
+        ];
+
+        var daily = HistoryPeakSpeedReader.ComputeDaily(responses, day, day);
+        var normalized = HistoryPeakSpeedData.Normalize(daily.Concat(new[]
+        {
+            new HistoryPeakSpeedSample("2026-12-20", HistoryPeakScopes.Supplier, "ignored", " OpenAI ", 1),
+            new HistoryPeakSpeedSample("2026-12-20", HistoryPeakScopes.Supplier, "", "unknown", 999),
+            new HistoryPeakSpeedSample("2026-12-20", HistoryPeakScopes.SourceSupplier, "", "openai", 999)
+        }).ToArray())!;
+        Assert.Equal(daily, normalized);
+        var all = HistoryPeakSpeedReader.Resolve(normalized, day, day);
+        Assert.Equal(2, all.SupplierPeaks.Count);
+        Assert.Equal(500, all.SupplierPeaks["openai"], 4);
+        Assert.Equal(100, all.SupplierPeaks["anthropic"], 4);
+        var onlyDsh = HistoryPeakSpeedReader.Resolve(normalized, day, day, "DSH");
+        Assert.Equal(200, onlyDsh.SupplierPeaks["openai"], 4);
+        Assert.Equal(100, onlyDsh.SupplierPeaks["anthropic"], 4);
+        var combined = HistoryPeakSpeeds.Combine(onlyDsh, new HistoryPeakSpeeds(
+            new Dictionary<string, double>(), new Dictionary<string, double>())
+        {
+            SupplierPeaks = new Dictionary<string, double> { ["OPENAI"] = 600, ["anthropic"] = 50 }
+        });
+        Assert.Equal(600, combined.SupplierPeaks["openai"], 4);
+        Assert.Equal(100, combined.SupplierPeaks["anthropic"], 4);
+        var legacy = daily.Where(sample => sample.Scope != HistoryPeakScopes.Supplier
+            && sample.Scope != HistoryPeakScopes.SourceSupplier).ToArray();
+        Assert.Empty(HistoryPeakSpeedReader.Resolve(legacy, day, day).SupplierPeaks);
+    }
 }

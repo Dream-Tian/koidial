@@ -5,6 +5,7 @@ namespace KoiDial.History;
 /// <summary>历史页底部明细表的聚合维度。</summary>
 public enum UsageBreakdownDimension
 {
+    Source,
     Provider,
     Model
 }
@@ -34,7 +35,7 @@ public sealed record UsageBreakdownRow(string Key, string Name, DailyUsageTotals
 }
 
 /// <summary>
-/// 把筛选后的日汇总按供应商或模型重新聚合。供应商按来源 id 合并，模型按模型名合并；
+/// 把筛选后的日汇总按供应商或模型重新聚合。来源按工具、供应商按结构化路由 id 合并，模型按模型名合并；
 /// 两个维度都保留费用、缓存命中和测速所需的全部计数，不重新读取原始会话日志。
 /// </summary>
 public static class UsageBreakdowns
@@ -71,9 +72,12 @@ public static class UsageBreakdowns
                 continue;
             }
 
-            var key = dimension == UsageBreakdownDimension.Provider
-                ? rowSource.ToLowerInvariant()
-                : DailyUsageReports.NormalizeModelName(row.Model);
+            var key = dimension switch
+            {
+                UsageBreakdownDimension.Source => rowSource.ToLowerInvariant(),
+                UsageBreakdownDimension.Provider => ProviderMetadata.Normalize(row.ProviderId) ?? "",
+                _ => DailyUsageReports.NormalizeModelName(row.Model)
+            };
             if (!groups.TryGetValue(key, out var accumulator))
             {
                 accumulator = new Accumulator();
@@ -120,6 +124,7 @@ public static class UsageBreakdowns
             return key;
         }
 
+        if (dimension == UsageBreakdownDimension.Provider) return key.Length == 0 ? "未知供应商" : key;
         return key.Length == 0 ? "未标注来源" : LiveSources.DisplayName(key);
     }
 

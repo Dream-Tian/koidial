@@ -352,7 +352,7 @@ internal sealed class GeminiSessionParser : ILiveSessionParser
             {
                 var start = fromCheckpoint ? null : _pendingStartMs;
                 var response = new LiveResponse(key, LiveSources.Gemini, _agentId, _sessionId, model, start, ts,
-                    usage.Input, usage.Cached, 0, usage.Output, usage.Reasoning, null, true);
+                    usage.Input, usage.Cached, 0, usage.Output, usage.Reasoning, null, true) { ProviderId = ProviderMetadata.Read(record), FastMode = ProviderMetadata.Fast(record) };
                 emit(response);
                 Remember(response);
                 if (model is not null) _model = model;

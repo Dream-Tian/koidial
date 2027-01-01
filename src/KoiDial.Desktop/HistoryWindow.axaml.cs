@@ -55,10 +55,10 @@ public partial class HistoryWindow : Window
     private DailyUsageReport? _report;
     private DailyUsageReport? _previousReport;
     private IReadOnlyList<DailyUsageDay> _days = [];
-    private IReadOnlyList<LiveResponse> _localPeakResponses = [];
+    private IReadOnlyList<UsageBreakdownRow> _sourceBreakdown = [];
     private IReadOnlyList<UsageBreakdownRow> _providerBreakdown = [];
     private IReadOnlyList<UsageBreakdownRow> _modelBreakdown = [];
-    private UsageBreakdownDimension _breakdownDimension = UsageBreakdownDimension.Provider;
+    private UsageBreakdownDimension _breakdownDimension = UsageBreakdownDimension.Source;
     private UsageBreakdownSortColumn _breakdownSortColumn = UsageBreakdownSortColumn.Requests;
     private bool _breakdownSortDescending = true;
     private const string BreakdownColumnDefinitions = "2.3*,1*,1.05*,1*,1.1*,1.1*,1.15*";
@@ -400,21 +400,10 @@ public partial class HistoryWindow : Window
                 App.RefreshWidgetSnapshot();
             }
             if (version != _loadVersion) return;
-            IReadOnlyList<LiveResponse> peakResponses = [];
-            try
-            {
-                peakResponses = await App.HistoryReader.ReadHistoricalResponsesAsync();
-            }
-            catch (Exception)
-            {
-                // 峰值只是附加指标，读取失败时显示 —，不影响历史汇总本身。
-            }
-            if (version != _loadVersion) return;
-            _localPeakResponses = peakResponses;
             if (state is not null)
             {
                 ApplySnapshot(state);
-                // 打开窗口时 Opened 可能已用同步快照先画过一次；原始日志到达后即使快照没变也要补上峰值。
+                // 打开窗口时可能已用缓存画过一次；日峰值随快照更新。
                 if (_report is not null) UpdateReport();
             }
         }
@@ -492,6 +481,7 @@ public partial class HistoryWindow : Window
             ChartLegend.Children.Clear();
             HistoryChartCanvas.Children.Clear();
             ToolTip.SetTip(RefreshHistoryButton, $"刷新失败：{_loadError}");
+            _sourceBreakdown = [];
             _providerBreakdown = [];
             _modelBreakdown = [];
             RenderBreakdownTable();
@@ -503,13 +493,18 @@ public partial class HistoryWindow : Window
         _days = report.Days;
         var previous = _hasPrevious ? _previousReport?.Totals : null;
         UpdateSummary(report, previous);
+        var sourceRows = _index.Breakdown(_rangeStartDate, _rangeEndDate, SourceFilter,
+            UsageBreakdownDimension.Source);
         var providerRows = _index.Breakdown(_rangeStartDate, _rangeEndDate, SourceFilter,
             UsageBreakdownDimension.Provider);
         var modelRows = _index.Breakdown(_rangeStartDate, _rangeEndDate, SourceFilter,
             UsageBreakdownDimension.Model);
         var peaks = PeaksForSelection(_rangeStartDate, _rangeEndDate);
-        _providerBreakdown = providerRows
+        _sourceBreakdown = sourceRows
             .Select(row => row with { PeakSpeed = PeakFor(peaks.ProviderPeaks, row.Key) })
+            .ToArray();
+        _providerBreakdown = providerRows
+            .Select(row => row with { PeakSpeed = PeakFor(peaks.SupplierPeaks, row.Key) })
             .ToArray();
         _modelBreakdown = modelRows
             .Select(row => row with { PeakSpeed = PeakFor(peaks.ModelPeaks, row.Key) })
@@ -529,13 +524,6 @@ public partial class HistoryWindow : Window
             : $"{_rangeStartDate:yyyy/MM/dd} – {_rangeEndDate:yyyy/MM/dd} · {days} 天";
     }
 
-    /// <summary>只有当前选择包含本机时，才有可读取的逐请求原始日志。</summary>
-    private bool IncludesLocalPeaks =>
-        !_usageSyncEnabled
-        || string.Equals(_deviceKey, UsageSyncRows.AllDevices, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(_deviceKey, App.LocalDeviceId, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(_deviceKey, _state?.LocalDeviceId, StringComparison.OrdinalIgnoreCase);
-
     private static double? PeakFor(IReadOnlyDictionary<string, double> peaks, string key) =>
         peaks.TryGetValue(key, out var peak) ? peak : null;
 
@@ -545,9 +533,7 @@ public partial class HistoryWindow : Window
     /// </summary>
     private HistoryPeakSpeeds PeaksForSelection(DateOnly from, DateOnly toInclusive)
     {
-        var peaks = IncludesLocalPeaks
-            ? HistoryPeakSpeedReader.Compute(_localPeakResponses, from, toInclusive, SourceFilter)
-            : HistoryPeakSpeeds.Empty;
+        var peaks = HistoryPeakSpeeds.Empty;
         IEnumerable<UsageSyncSnapshot> devices = _deviceKey == UsageSyncRows.AllDevices
             ? _deviceSnapshots
             : _deviceSnapshots.Where(device =>
@@ -676,7 +662,12 @@ public partial class HistoryWindow : Window
             return;
         }
 
-        var dimension = tag == "model" ? UsageBreakdownDimension.Model : UsageBreakdownDimension.Provider;
+        var dimension = tag switch
+        {
+            "model" => UsageBreakdownDimension.Model,
+            "provider" => UsageBreakdownDimension.Provider,
+            _ => UsageBreakdownDimension.Source
+        };
         if (dimension == _breakdownDimension)
         {
             return;
@@ -710,18 +701,23 @@ public partial class HistoryWindow : Window
 
     private void RenderBreakdownTable()
     {
+        var sources = _breakdownDimension == UsageBreakdownDimension.Source;
         var providers = _breakdownDimension == UsageBreakdownDimension.Provider;
+        var models = _breakdownDimension == UsageBreakdownDimension.Model;
+        SourceTableCountText.Text = _sourceBreakdown.Count.ToString();
         ProviderTableCountText.Text = _providerBreakdown.Count.ToString();
         ModelTableCountText.Text = _modelBreakdown.Count.ToString();
+        SourceTableTab.Classes.Set("active", sources);
         ProviderTableTab.Classes.Set("active", providers);
-        ModelTableTab.Classes.Set("active", !providers);
+        ModelTableTab.Classes.Set("active", models);
+        SourceTabIndicator.IsVisible = sources;
         ProviderTabIndicator.IsVisible = providers;
-        ModelTabIndicator.IsVisible = !providers;
-        BreakdownNameHeader.Text = providers ? "供应商" : "模型";
+        ModelTabIndicator.IsVisible = models;
+        BreakdownNameHeader.Text = sources ? "工具" : providers ? "供应商" : "模型";
         UpdateBreakdownSortHeaders();
 
         BreakdownRowsPanel.Children.Clear();
-        var source = providers ? _providerBreakdown : _modelBreakdown;
+        var source = sources ? _sourceBreakdown : providers ? _providerBreakdown : _modelBreakdown;
         var rows = UsageBreakdowns.Sort(source, _breakdownSortColumn, _breakdownSortDescending);
         BreakdownEmptyText.IsVisible = rows.Count == 0;
         BreakdownScroll.MinHeight = rows.Count == 0 ? 48 : 0;
@@ -735,7 +731,7 @@ public partial class HistoryWindow : Window
 
         foreach (var row in rows)
         {
-            BreakdownRowsPanel.Children.Add(BuildBreakdownRow(row, providers));
+            BreakdownRowsPanel.Children.Add(BuildBreakdownRow(row, sources));
         }
     }
 
@@ -1504,10 +1500,18 @@ public partial class HistoryWindow : Window
                 return;
             }
 
+            var exportRows = UsageSyncRows.Select(_deviceSnapshots, _deviceKey);
+            var from = _rangeStartDate; var to = _rangeEndDate; var sourceFilter = SourceFilter;
+            var dimension = _breakdownDimension switch
+            {
+                UsageBreakdownDimension.Provider => CsvUsageDimension.Provider,
+                UsageBreakdownDimension.Model => CsvUsageDimension.Model,
+                _ => CsvUsageDimension.Source
+            };
             var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
                 Title = "导出用量历史",
-                SuggestedFileName = $"koidial-history-{DateTime.Now:yyyyMMdd}.csv",
+                SuggestedFileName = $"koidial-{dimension.ToString().ToLowerInvariant()}-{DateTime.Now:yyyyMMdd}.csv",
                 DefaultExtension = "csv",
                 FileTypeChoices = new[]
                 {
@@ -1524,20 +1528,14 @@ public partial class HistoryWindow : Window
             ExportButton.Content = "导出中…";
 
             // CSV 与界面卡片共用同一个 DailyUsageReport，避免两处口径不一致。
-            var csv = DailyUsageCsv.Build(report);
+            var csv = DailyUsageCsv.Build(exportRows, from, to, dimension, sourceFilter);
             await using (var stream = await file.OpenWriteAsync())
             await using (var writer = new StreamWriter(stream, new UTF8Encoding(true)))
             {
                 await writer.WriteAsync(csv);
             }
 
-            var rowCount = 0;
-            foreach (var day in report.Days)
-            {
-                rowCount += day.Sources.Count(source => source.Totals.Requests > 0);
-            }
-
-            ToolTip.SetTip(ExportButton, $"已导出 {rowCount} 行 CSV");
+            ToolTip.SetTip(ExportButton, "已按当前工具 / 供应商 / 模型维度导出 CSV");
             ExportButton.Classes.Set("feedback-busy", false);
             ExportButton.Classes.Set("feedback-success", true);
             ExportButton.Content = "已导出 ✓";

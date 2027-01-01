@@ -330,6 +330,15 @@ internal sealed class ClaudeSessionParser : ILiveSessionParser
                 Final = previous.Final || final
             };
 
+        var rawUsage = LiveJson.TryObject(message, "usage", out var u) ? u : default;
+        response = response with
+        {
+            ProviderId = ProviderMetadata.Read(message) ?? ProviderMetadata.Read(root) ?? response.ProviderId,
+            FastMode = ProviderMetadata.Fast(message) ?? ProviderMetadata.Fast(rawUsage) ?? response.FastMode,
+            CacheWrite1hInputTokens = Math.Min(response.CacheWriteInputTokens,
+                Math.Max(response.CacheWrite1hInputTokens, ProviderMetadata.CacheWrite1h(rawUsage)))
+        };
+
         if (previous is null)
         {
             _pendingStartMs = null;
@@ -389,6 +398,15 @@ internal sealed class ClaudeSessionParser : ILiveSessionParser
                 Model = model ?? previous.Model,
                 Final = previous.Final || final
             };
+
+        var rawUsage = LiveJson.TryObject(message, "usage", out var u) ? u : default;
+        response = response with
+        {
+            ProviderId = ProviderMetadata.Read(message) ?? response.ProviderId,
+            FastMode = ProviderMetadata.Fast(message) ?? ProviderMetadata.Fast(rawUsage) ?? response.FastMode,
+            CacheWrite1hInputTokens = Math.Min(response.CacheWriteInputTokens,
+                Math.Max(response.CacheWrite1hInputTokens, ProviderMetadata.CacheWrite1h(rawUsage)))
+        };
 
         _claimedStarts.Remove(key);
         _pendingStartMs = null;

@@ -4,17 +4,20 @@ using KoiDial.Live;
 
 namespace KoiDial.History;
 
-/// <summary>可同步的峰值作用域：供应商、跨来源模型、单来源内模型。</summary>
+/// <summary>可同步的峰值作用域：兼容旧版客户端来源 provider、模型、实际供应商及单来源内分组。</summary>
 public static class HistoryPeakScopes
 {
     public const string Provider = "provider";
     public const string Model = "model";
     public const string SourceModel = "source_model";
+    public const string Supplier = "supplier";
+    public const string SourceSupplier = "source_supplier";
 }
 
 /// <summary>
 /// 某台设备某个本地日内，一组请求的实测峰值速度（tok/s，未四舍五入）。
 /// 只保存日期、分组标识和速度，不包含请求键、会话、文件路径或任何文本。
+/// supplier/source_supplier 的 Model 字段存供应商标识，保持同步快照结构兼容。
 /// </summary>
 public sealed record HistoryPeakSpeedSample(
     [property: JsonPropertyName("day")] string Day,
@@ -28,6 +31,9 @@ public sealed record HistoryPeakSpeeds(
     IReadOnlyDictionary<string, double> ProviderPeaks,
     IReadOnlyDictionary<string, double> ModelPeaks)
 {
+    public IReadOnlyDictionary<string, double> SupplierPeaks { get; init; } =
+        new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
     public static HistoryPeakSpeeds Empty { get; } = new(
         new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
         new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
@@ -49,7 +55,13 @@ public sealed record HistoryPeakSpeeds(
             if (!models.TryGetValue(pair.Key, out var current) || pair.Value > current) models[pair.Key] = pair.Value;
         }
 
-        return new HistoryPeakSpeeds(providers, models);
+        var suppliers = new Dictionary<string, double>(left.SupplierPeaks, StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in right.SupplierPeaks)
+        {
+            if (!suppliers.TryGetValue(pair.Key, out var current) || pair.Value > current) suppliers[pair.Key] = pair.Value;
+        }
+
+        return new HistoryPeakSpeeds(providers, models) { SupplierPeaks = suppliers };
     }
 }
 
@@ -65,17 +77,22 @@ public static class HistoryPeakSpeedData
             if (sample is null || !DailyUsageTime.TryParseDay(sample.Day, out var parsedDay)
                 || !double.IsFinite(sample.Speed) || sample.Speed <= 0) continue;
             var scope = (sample.Scope ?? string.Empty).Trim().ToLowerInvariant();
-            if (scope is not (HistoryPeakScopes.Provider or HistoryPeakScopes.Model or HistoryPeakScopes.SourceModel))
+            if (scope is not (HistoryPeakScopes.Provider or HistoryPeakScopes.Model or HistoryPeakScopes.SourceModel
+                or HistoryPeakScopes.Supplier or HistoryPeakScopes.SourceSupplier))
             {
                 continue;
             }
 
-            var source = scope == HistoryPeakScopes.Model
+            var source = scope is HistoryPeakScopes.Model or HistoryPeakScopes.Supplier
                 ? string.Empty
                 : (sample.SourceId ?? string.Empty).Trim().ToLowerInvariant();
-            var model = scope == HistoryPeakScopes.Provider
-                ? string.Empty
-                : DailyUsageReports.NormalizeModelName(sample.Model);
+            var model = scope switch
+            {
+                HistoryPeakScopes.Provider => string.Empty,
+                HistoryPeakScopes.Supplier or HistoryPeakScopes.SourceSupplier => NormalizeSupplier(sample.Model),
+                _ => DailyUsageReports.NormalizeModelName(sample.Model)
+            };
+            if (model is null || (scope == HistoryPeakScopes.SourceSupplier && source.Length == 0)) continue;
             var day = parsedDay.ToString(DailyUsageTime.DayFormat, CultureInfo.InvariantCulture);
             var key = (day, scope, source, model);
             if (!unique.TryGetValue(key, out var current) || sample.Speed > current) unique[key] = sample.Speed;
@@ -91,6 +108,9 @@ public static class HistoryPeakSpeedData
                 pair.Key.Model, pair.Value))
             .ToArray());
     }
+
+    internal static string? NormalizeSupplier(string? supplier) =>
+        ProviderMetadata.Normalize(supplier) is { } id && id != "unknown" ? id : null;
 }
 
 /// <summary>
@@ -110,9 +130,10 @@ public static class HistoryPeakSpeedReader
         var filter = NormalizeSourceFilter(sourceId);
         var providers = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var models = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var suppliers = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         foreach (var sample in samples)
         {
-            if (!DailyUsageTime.TryParseDay(sample.Day, out var day) || day < from || day > toInclusive
+            if (sample is null || !DailyUsageTime.TryParseDay(sample.Day, out var day) || day < from || day > toInclusive
                 || !double.IsFinite(sample.Speed) || sample.Speed <= 0) continue;
             if (sample.Scope == HistoryPeakScopes.Provider)
             {
@@ -128,9 +149,16 @@ public static class HistoryPeakSpeedReader
             {
                 KeepMax(models, sample.Model, sample.Speed);
             }
+            else if ((sample.Scope == HistoryPeakScopes.Supplier && filter is null)
+                || (sample.Scope == HistoryPeakScopes.SourceSupplier && filter is not null
+                    && string.Equals(sample.SourceId, filter, StringComparison.OrdinalIgnoreCase)))
+            {
+                if (HistoryPeakSpeedData.NormalizeSupplier(sample.Model) is { } supplier)
+                    KeepMax(suppliers, supplier, sample.Speed);
+            }
         }
 
-        return new HistoryPeakSpeeds(providers, models);
+        return new HistoryPeakSpeeds(providers, models) { SupplierPeaks = suppliers };
     }
 
     /// <summary>按主界面同口径计算本机范围内各供应商、模型的最高实测峰值。</summary>
@@ -146,7 +174,7 @@ public static class HistoryPeakSpeedReader
     }
 
     /// <summary>
-    /// 计算设备范围内每日三种分组的实测峰值，用于写入同步快照。模型作用域同时保留跨来源并发
+    /// 计算设备范围内每日五种分组的实测峰值，用于写入同步快照。模型作用域同时保留跨来源并发
     /// （source=全部时使用）与单来源内并发（按来源筛选时使用），不能拿两者互相替代。
     /// </summary>
     public static IReadOnlyList<HistoryPeakSpeedSample> ComputeDaily(
@@ -160,6 +188,8 @@ public static class HistoryPeakSpeedReader
         var providers = new Dictionary<(DateOnly Day, string Source), PeakTracker>();
         var models = new Dictionary<(DateOnly Day, string Model), PeakTracker>();
         var sourceModels = new Dictionary<(DateOnly Day, string Source, string Model), PeakTracker>();
+        var suppliers = new Dictionary<(DateOnly Day, string Supplier), PeakTracker>();
+        var sourceSuppliers = new Dictionary<(DateOnly Day, string Source, string Supplier), PeakTracker>();
         foreach (var response in responses)
         {
             if (response is null || !response.Final || response.OutputTokens <= 0
@@ -181,6 +211,11 @@ public static class HistoryPeakSpeedReader
             Add(providers, (day, source), response, dayStart);
             Add(models, (day, model), response, dayStart);
             Add(sourceModels, (day, source, model), response, dayStart);
+            if (HistoryPeakSpeedData.NormalizeSupplier(response.ProviderId) is { } supplier)
+            {
+                Add(suppliers, (day, supplier), response, dayStart);
+                if (source.Length != 0) Add(sourceSuppliers, (day, source, supplier), response, dayStart);
+            }
         }
 
         var samples = new List<HistoryPeakSpeedSample>();
@@ -200,6 +235,17 @@ public static class HistoryPeakSpeedReader
         {
             if (pair.Value.Peak is { } peak)
                 samples.Add(Sample(pair.Key.Day, HistoryPeakScopes.SourceModel, pair.Key.Source, pair.Key.Model, peak));
+        }
+
+        foreach (var pair in suppliers)
+        {
+            if (pair.Value.Peak is { } peak)
+                samples.Add(Sample(pair.Key.Day, HistoryPeakScopes.Supplier, string.Empty, pair.Key.Supplier, peak));
+        }
+        foreach (var pair in sourceSuppliers)
+        {
+            if (pair.Value.Peak is { } peak)
+                samples.Add(Sample(pair.Key.Day, HistoryPeakScopes.SourceSupplier, pair.Key.Source, pair.Key.Supplier, peak));
         }
 
         samples.Sort((left, right) =>

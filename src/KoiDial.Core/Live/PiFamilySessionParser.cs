@@ -259,7 +259,7 @@ internal sealed class PiFamilySessionParser : ILiveSessionParser
         {
             var response = new LiveResponse(key, _omp ? LiveSources.Omp : LiveSources.Pi, _agentId, _sessionId,
                 model, failed ? null : started, end, tokens.Input, tokens.Cached, tokens.Write, tokens.Output,
-                tokens.Reasoning, null, true);
+                tokens.Reasoning, null, true) { ProviderId = ProviderMetadata.Read(message), FastMode = ProviderMetadata.Fast(message) };
             emit(response);
             if (model is not null) _model = model;
         }
@@ -322,7 +322,7 @@ internal sealed class PiFamilySessionParser : ILiveSessionParser
         var tokens = ReadUsage(usage, omp: true);
         if (!tokens.HasAny) return;
         emit(new LiveResponse("omp:" + id + ":" + time, LiveSources.Omp, _agentId, _sessionId, modelValue.GetString(),
-            null, time, tokens.Input, tokens.Cached, tokens.Write, tokens.Output, tokens.Reasoning, null, true));
+            null, time, tokens.Input, tokens.Cached, tokens.Write, tokens.Output, tokens.Reasoning, null, true) { ProviderId = ProviderMetadata.Read(root), FastMode = ProviderMetadata.Fast(root) });
     }
 
     private void ApplyPiSideCall(JsonElement root, string id, long time, Action<LiveResponse> emit, bool hasModel)
@@ -340,7 +340,7 @@ internal sealed class PiFamilySessionParser : ILiveSessionParser
             if (!tokens.HasAny) return;
             emit(new LiveResponse("pi:" + id + ":" + time, LiveSources.Pi, _agentId, _sessionId,
                 modelValue.GetString(), null, time, tokens.Input, tokens.Cached, tokens.Write, tokens.Output,
-                tokens.Reasoning, null, true));
+                tokens.Reasoning, null, true) { ProviderId = ProviderMetadata.Read(root), FastMode = ProviderMetadata.Fast(root) });
             return;
         }
 

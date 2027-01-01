@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Avalonia;
 using System.Net.Http;
 using System.Reflection;
@@ -26,6 +27,7 @@ namespace KoiDial;
 public partial class SettingsWindow : Window
 {
     private readonly MainWindow? _mainWindow;
+    private readonly Action<string, string?> _planCredentialWriter;
     private bool _loading = true;
     private string? _pendingRemoveDeviceId;
     private bool _syncBusy;
@@ -40,14 +42,24 @@ public partial class SettingsWindow : Window
     {
     }
 
-    public SettingsWindow(MainWindow? mainWindow)
+    public SettingsWindow(MainWindow? mainWindow) : this(mainWindow, CodingPlanCredentials.Set) { }
+
+    internal SettingsWindow(MainWindow? mainWindow, Action<string, string?> planCredentialWriter)
     {
         _mainWindow = mainWindow;
+        _planCredentialWriter = planCredentialWriter;
         InitializeComponent();
         NativeMenu.SetMenu(this, App.BuildWindowMenu(this));
         MacWindowResize.Attach(this);
         WindowsWindowResize.Attach(this);
-        Opened += (_, _) => ApplyShellStyle();
+        Opened += async (_, _) =>
+        {
+            ApplyShellStyle();
+            if (App.SettingsStore.LastLoadWarning is not null || CleanupIds(App.Settings).Length == 0) return;
+            CodingPlanSettings.IsEnabled = false;
+            try { await CleanupPendingPlanCredentialsAsync(); }
+            finally { CodingPlanSettings.IsEnabled = true; }
+        };
 
         PointerPressed += (_, eventArgs) =>
         {
@@ -94,6 +106,16 @@ public partial class SettingsWindow : Window
         ChatGptBaseBox.Text = settings.ChatGptBaseUrl;
         ChatGptBaseBox.TextChanged += (_, _) => UpdateQuotaHostApproval();
         UpdateQuotaHostApproval();
+        PlanProviderBox.ItemsSource = CodingPlanProvider.All;
+        PlanProviderBox.SelectionChanged += (_, _) =>
+        {
+            if (_updatingPlanFields) return;
+            PlanKeyBox.Text = "";
+            UpdatePlanHost();
+        };
+        PlanAccountBox.SelectionChanged += (_, _) => { if (!_updatingPlanFields) LoadPlanFields(); };
+        PlanProviderBox.SelectedIndex = 0;
+        BuildPlanAccountChoices();
         UpdateStyleLabels();
         UpdateColorSwatches();
         UpdateFilterSummary();
@@ -102,6 +124,11 @@ public partial class SettingsWindow : Window
         RefreshAboutPage();
         _loading = false;
         RefreshDevicePage();
+        if (App.SettingsStore.LastLoadWarning is { } warning)
+        {
+            SettingsPersistenceMessage.Text = warning;
+            SettingsPersistenceMessage.IsVisible = true;
+        }
     }
 
     private void CloseButton_Click(object? sender, RoutedEventArgs e) => Close();
@@ -126,6 +153,8 @@ public partial class SettingsWindow : Window
 
     public void ShowTab(string tag)
     {
+        var plans = tag == "Plans";
+        if (plans) tag = "General";
         if (tag is not ("Source" or "General" or "Appearance" or "Filter" or "Device" or "About"))
         {
             tag = "Source";
@@ -145,6 +174,9 @@ public partial class SettingsWindow : Window
         SetActive(AboutTab, tag == "About");
         // 各页高度差别大，切页时回到顶部，免得短页沿用上一页的滚动位置。
         PageScroll.Offset = default;
+        if (plans) Avalonia.Threading.Dispatcher.UIThread.Post(() => PlanAccountHeading.BringIntoView(),
+            Avalonia.Threading.DispatcherPriority.Loaded);
+        if (tag == "Source") BuildLiveSourceRows();
         if (tag == "Filter")
         {
             // 每次进页面都按最新数据重建，避免列表还是旧的。
@@ -170,7 +202,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        Save(App.Settings with { UseDarkTheme = tag == "Dark" });
+        if (!Save(App.Settings with { UseDarkTheme = tag == "Dark" })) return;
         App.ApplyTheme(tag == "Dark");
         UpdateThemeButtons(tag == "Dark");
         UpdateColorSwatches();
@@ -185,7 +217,7 @@ public partial class SettingsWindow : Window
 
         var radius = (int)Math.Round(e.NewValue);
         RadiusValueText.Text = radius.ToString();
-        Save(App.Settings with { WindowCornerRadius = radius });
+        if (!Save(App.Settings with { WindowCornerRadius = radius })) return;
         _mainWindow?.RefreshStyle();
         ApplyShellStyle();
     }
@@ -199,7 +231,7 @@ public partial class SettingsWindow : Window
 
         var percent = (int)Math.Round(e.NewValue);
         OpacityValueText.Text = $"{percent}%";
-        Save(App.Settings with { WindowOpacity = percent / 100d });
+        if (!Save(App.Settings with { WindowOpacity = percent / 100d })) return;
         _mainWindow?.RefreshStyle();
     }
 
@@ -235,7 +267,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        Save(App.Settings with { BackgroundColor = background, TextColor = text });
+        if (!Save(App.Settings with { BackgroundColor = background, TextColor = text })) return;
         App.ApplyTheme(App.Settings.UseDarkTheme);
         UpdateColorSwatches();
     }
@@ -317,6 +349,7 @@ public partial class SettingsWindow : Window
         var settings = App.Settings;
         var detections = App.SettingsStore.LastDetection
             .ToDictionary(item => item.SourceId, StringComparer.Ordinal);
+        var diagnostics = App.HistoryReader.SourceDiagnostics.ToDictionary(x => x.SourceId, StringComparer.Ordinal);
         var ordered = LiveSources.Catalog
             .Select((source, index) => (Source: source, Index: index, Enabled: settings.IsLiveSourceEnabled(source.Id)))
             .OrderByDescending(item => item.Enabled)
@@ -367,6 +400,19 @@ public partial class SettingsWindow : Window
             }
 
             labels.Children.Add(hint);
+            if (ordered[index].Enabled)
+            {
+                var diagnosticText = SourceDiagnosticHint(diagnostics.GetValueOrDefault(source.Id));
+                var status = new TextBlock
+                {
+                    Text = diagnosticText,
+                    FontSize = 10,
+                    Foreground = Brush("AppMutedBrush"),
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                };
+                ToolTip.SetTip(status, diagnosticText);
+                labels.Children.Add(status);
+            }
             Grid.SetColumn(labels, 1);
             grid.Children.Add(labels);
 
@@ -406,6 +452,20 @@ public partial class SettingsWindow : Window
 
         SourceIconCache[sourceId] = icon;
         return icon;
+    }
+
+    private static string SourceDiagnosticHint(HistorySourceDiagnostic? status)
+    {
+        if (status is null) return "历史读取：等待首次扫描（关于页可立即更新）";
+        string Stamp(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).ToLocalTime().ToString("MM/dd HH:mm");
+        var outcome = !status.RootExists ? (status.HadHistory ? "原始记录不可用，已保留历史" : "未找到数据")
+            : status.DatabaseUnavailable ? "数据库读取失败，稍后重试"
+            : status.UnreadableFiles > 0 ? $"{status.UnreadableFiles} 个文件不可读"
+            : status.FileCount == 0 ? "未发现会话" : $"已读取 {status.FileCount} 项";
+        var parts = new List<string> { outcome, $"检查 {Stamp(status.CheckedAtMs)}" };
+        if (status.LatestFileAtMs is { } latest) parts.Add($"记录更新 {Stamp(latest)}");
+        if (status.MalformedLines > 0) parts.Add($"解析失败 {status.MalformedLines}");
+        return string.Join(" · ", parts);
     }
 
     private static string SourceHint(LiveSourceInfo source, LiveSourceDetection? detection)
@@ -475,7 +535,7 @@ public partial class SettingsWindow : Window
         }
 
         var enabled = box.IsChecked == true;
-        Save(App.Settings.WithLiveSource(id, enabled));
+        if (!Save(App.Settings.WithLiveSource(id, enabled))) return;
         BuildLiveSourceRows();
     }
 
@@ -486,18 +546,18 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        Save(App.Settings with { RefreshIntervalSeconds = seconds });
+        if (!Save(App.Settings with { RefreshIntervalSeconds = seconds })) return;
     }
 
     private void VisibleOnlyBox_Click(object? sender, RoutedEventArgs e)
     {
-        Save(App.Settings with { RefreshOnlyWhenVisible = VisibleOnlyBox.IsChecked == true });
+        if (!Save(App.Settings with { RefreshOnlyWhenVisible = VisibleOnlyBox.IsChecked == true })) return;
     }
 
     private void KeepOnTopBox_Click(object? sender, RoutedEventArgs e)
     {
         var enabled = KeepOnTopBox.IsChecked == true;
-        Save(App.Settings with { KeepWindowOnTop = enabled });
+        if (!Save(App.Settings with { KeepWindowOnTop = enabled })) return;
         Topmost = enabled;
         _mainWindow?.RefreshWindowMode();
     }
@@ -509,7 +569,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        Save(App.Settings with { WindowCorner = key });
+        if (!Save(App.Settings with { WindowCorner = key })) return;
         _mainWindow?.RefreshWindowPlacement();
     }
 
@@ -520,7 +580,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        Save(App.Settings with { FontStyle = key });
+        if (!Save(App.Settings with { FontStyle = key })) return;
         App.ApplyFont(key);
     }
 
@@ -531,7 +591,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        Save(App.Settings with { WidgetRange = key });
+        if (!Save(App.Settings with { WidgetRange = key })) return;
         App.RefreshWidgetSnapshot(force: true);
     }
 
@@ -541,7 +601,13 @@ public partial class SettingsWindow : Window
         try
         {
             StartupLaunch.SetEnabled(enabled);
-            Save(App.Settings with { LaunchAtLogin = StartupLaunch.IsEnabled() });
+            if (!Save(App.Settings with { LaunchAtLogin = StartupLaunch.IsEnabled() }))
+            {
+                StartupLaunch.SetEnabled(App.Settings.LaunchAtLogin);
+                LaunchAtLoginBox.IsChecked = StartupLaunch.IsEnabled();
+                LaunchHint.Text = "设置未保存。";
+                return;
+            }
             LaunchHint.Text = "登录后自动打开 KoiDial";
         }
         catch (Exception exception)
@@ -554,7 +620,7 @@ public partial class SettingsWindow : Window
     private void MiniModeBox_Click(object? sender, RoutedEventArgs e)
     {
         var enabled = MiniModeBox.IsChecked == true;
-        Save(App.Settings with { MiniMode = enabled });
+        if (!Save(App.Settings with { MiniMode = enabled })) return;
         _mainWindow?.RefreshWindowMode();
     }
 
@@ -577,9 +643,189 @@ public partial class SettingsWindow : Window
             LocalProxyBox.Text = proxy;
         }
 
-        Save(App.Settings with { LocalProxyEnabled = enabled, LocalProxyAddress = proxy });
+        if (!Save(App.Settings with { LocalProxyEnabled = enabled, LocalProxyAddress = proxy })) return;
         ShowNetworkMessage(enabled ? "已开启本地代理，正在重新读取 ChatGPT 配额。" : "已关闭本地代理，联网跟随系统代理。", isError: false);
-        _ = _mainWindow?.RefreshAfterSettingsAsync(networkChanged: true);
+        _ = App.RefreshQuotaSettingsAsync(_mainWindow);
+    }
+
+    private bool _updatingPlanFields;
+    private sealed record PlanChoice(CodingPlanAccount? Account)
+    {
+        public override string ToString() => Account?.Title ?? "＋ 新增账号";
+    }
+
+    private CodingPlanAccount? SelectedPlanAccount => (PlanAccountBox.SelectedItem as PlanChoice)?.Account;
+
+    private void BuildPlanAccountChoices(string? selectId = null)
+    {
+        var rows = new[] { new PlanChoice(null) }.Concat(
+            App.Settings.EffectiveCodingPlanAccounts.Select(a => new PlanChoice(a))).ToArray();
+        _updatingPlanFields = true;
+        try
+        {
+            PlanAccountBox.ItemsSource = rows;
+            PlanAccountBox.SelectedItem = rows.FirstOrDefault(r => r.Account?.Id == selectId) ?? rows[0];
+        }
+        finally { _updatingPlanFields = false; }
+        LoadPlanFields();
+    }
+
+    private void LoadPlanFields()
+    {
+        var account = SelectedPlanAccount;
+        _updatingPlanFields = true;
+        try
+        {
+            if (account is not null) PlanProviderBox.SelectedItem = account.Provider;
+            PlanProviderBox.IsEnabled = account is null;
+            PlanAccountNameBox.Text = account?.Name ?? "";
+            PlanExpiryBox.Text = account?.EndsOn?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "";
+            PlanKeyBox.Text = "";
+            PlanKeyBox.Watermark = account is null ? "该账号的订阅 Key" : "留空保留现有 Key";
+            RemovePlanButton.IsEnabled = account is not null;
+            RefreshPlanButton.IsEnabled = account is not null;
+            ConnectPlanButton.Content = account is null ? "添加账号" : "保存修改";
+        }
+        finally { _updatingPlanFields = false; }
+        UpdatePlanHost();
+        PlanConnectionMessage.Text = account is null ? "选择供应商并填入订阅 Key。" :
+            _mainWindow?.CodingPlanStatus(account.Id) ?? App.CodingPlanStatus(account.Id);
+    }
+
+    private void UpdatePlanHost()
+    {
+        if (PlanProviderBox.SelectedItem is CodingPlanProvider p)
+            PlanHostHint.Text = $"只向 {p.Endpoint.Host} 查询；不会使用 ChatGPT 自定义地址。";
+    }
+
+    private async void ConnectPlan_Click(object? sender, RoutedEventArgs e) => await ChangePlanAsync(false);
+    private async void RemovePlan_Click(object? sender, RoutedEventArgs e) => await ChangePlanAsync(true);
+    private async void RefreshPlan_Click(object? sender, RoutedEventArgs e)
+    {
+        if (SelectedPlanAccount is not { } account) return;
+        CodingPlanSettings.IsEnabled = false;
+        try
+        {
+            PlanConnectionMessage.Text = "正在查询此账号…";
+            PlanConnectionMessage.Text = await (_mainWindow?.RefreshCodingPlansAsync(account.Id) ?? App.RefreshCodingPlanAccountAsync(account.Id));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { PlanConnectionMessage.Text = "查询未完成，请重试。"; }
+        finally { CodingPlanSettings.IsEnabled = true; }
+    }
+
+    private async Task ChangePlanAsync(bool remove)
+    {
+        if (PlanProviderBox.SelectedItem is not CodingPlanProvider p) return;
+        var old = SelectedPlanAccount;
+        if (remove && old is null) return;
+        var key = PlanKeyBox.Text?.Trim();
+        var accounts = App.Settings.EffectiveCodingPlanAccounts.ToList();
+        CodingPlanAccount? account = old;
+        if (!remove)
+        {
+            if (old is null && string.IsNullOrEmpty(key)) { PlanConnectionMessage.Text = "请填写该账号的订阅 Key。"; return; }
+            if (old is null && accounts.Count >= CodingPlanAccount.MaxAccounts)
+            { PlanConnectionMessage.Text = "已达到本机账号数量上限。"; return; }
+            var name = PlanAccountNameBox.Text?.Trim();
+            if (string.IsNullOrEmpty(name))
+            {
+                var index = 1;
+                while (accounts.Any(a => a.ProviderId == p.Id && a.Name == $"账号 {index}")) index++;
+                name = old?.Name ?? $"账号 {index}";
+            }
+            name = CodingPlanAccount.NormalizeName(name);
+            if (accounts.Any(a => a.Id != old?.Id && a.ProviderId == p.Id &&
+                string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase)))
+            { PlanConnectionMessage.Text = "同一供应商已使用此备注，请换一个名称。"; return; }
+            DateOnly? endsOn = null;
+            var dateText = PlanExpiryBox.Text?.Trim();
+            if (!string.IsNullOrEmpty(dateText))
+            {
+                if (!DateOnly.TryParseExact(dateText, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+                { PlanConnectionMessage.Text = "到期日格式不正确，请按 yyyy-MM-dd 填写，或留空。"; return; }
+                endsOn = date;
+            }
+            account = old is null ? CodingPlanAccount.Create(p.Id, name, endsOn) : old with { Name = name, EndsOn = endsOn };
+        }
+
+        if (account is null) return;
+        CodingPlanSettings.IsEnabled = false;
+        try
+        {
+            await CleanupPendingPlanCredentialsAsync();
+            string? staged = null;
+            // Write a recoverable cleanup marker before creating a new credential. Never overwrite
+            // a live Key: replacement gets a new provider-bound ID and commits metadata atomically.
+            if (!remove && !string.IsNullOrEmpty(key))
+            {
+                if (old is not null) account = CodingPlanAccount.Create(account.ProviderId, account.Name, account.EndsOn);
+                staged = account.Id;
+                if (!Save(App.Settings with { PendingCodingPlanCleanup = CleanupIds(App.Settings, staged) }))
+                {
+                    PlanConnectionMessage.Text = "账号未保存，原账号未更改。";
+                    return;
+                }
+                await Task.Run(() => _planCredentialWriter(staged, key));
+            }
+            accounts = App.Settings.EffectiveCodingPlanAccounts.ToList();
+            var indexOfOld = old is null ? -1 : accounts.FindIndex(a => a.Id == old.Id);
+            if (remove) accounts.RemoveAll(a => a.Id == old!.Id);
+            else if (indexOfOld >= 0) accounts[indexOfOld] = account;
+            else accounts.Add(account);
+            var cleanup = CleanupIds(App.Settings, old is not null && (remove || staged is not null) ? old.Id : null)
+                .Where(id => id != staged).ToArray();
+            if (!Save(App.Settings with { CodingPlanAccounts = accounts, PendingCodingPlanCleanup = cleanup }))
+            {
+                PlanConnectionMessage.Text = "账号未保存，原账号未更改；待清理凭据会在重试时处理。";
+                await CleanupPendingPlanCredentialsAsync();
+                return;
+            }
+            await CleanupPendingPlanCredentialsAsync();
+            BuildPlanAccountChoices(remove ? null : account.Id);
+            PlanConnectionMessage.Text = remove ? "已从本机移除，不会取消供应商订阅。" : "账号已保存。";
+            {
+                try
+                {
+                    var status = await (_mainWindow?.RefreshCodingPlansAsync(account.Id) ?? App.RefreshCodingPlanAccountAsync(account.Id));
+                    if (!remove) PlanConnectionMessage.Text = status;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    if (!remove) PlanConnectionMessage.Text = "账号已保存，配额查询失败，请稍后重试。";
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            await CleanupPendingPlanCredentialsAsync();
+            PlanConnectionMessage.Text = "操作未完成，请检查订阅 Key、本机凭据库与网络后重试。";
+        }
+        finally { CodingPlanSettings.IsEnabled = true; }
+    }
+
+    private static string[] CleanupIds(CrossAppSettings settings, string? extra = null) =>
+        (settings.PendingCodingPlanCleanup ?? []).Concat(extra is null ? [] : new[] { extra })
+            .Where(CodingPlanAccount.IsCredentialId).Distinct(StringComparer.Ordinal).ToArray();
+
+    private async Task CleanupPendingPlanCredentialsAsync()
+    {
+        // Markers survive termination between the credential write and metadata commit.
+        // Never remove a credential referenced by the current recovered settings.
+        var pending = CleanupIds(App.Settings);
+        if (pending.Length == 0) return;
+        // Ensure the rollback copy also points to committed accounts before deleting any old Key.
+        // If this checkpoint fails, the durable pending marker remains, and old credentials are safe.
+        if (!Save(App.Settings)) return;
+        foreach (var id in pending)
+        {
+            if (App.Settings.EffectiveCodingPlanAccounts.Any(a => a.Id == id)) continue;
+            try
+            {
+                await Task.Run(() => _planCredentialWriter(id, null));
+                if (!Save(App.Settings with { PendingCodingPlanCleanup = CleanupIds(App.Settings).Where(x => x != id).ToArray() })) return;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { /* Keep durable marker for retry. */ }
+        }
     }
 
     private string? _displayedQuotaOrigin;
@@ -598,9 +844,9 @@ public partial class SettingsWindow : Window
     {
         if (_loading) return;
         var enabled = ChatGptQuotaEnabledBox.IsChecked == true;
-        Save(App.Settings with { ChatGptQuotaEnabled = enabled });
+        if (!Save(App.Settings with { ChatGptQuotaEnabled = enabled })) return;
         ShowNetworkMessage(enabled ? "已开启配额查询。" : "已停止配额查询和配额明细同步。", isError: false);
-        _ = _mainWindow?.RefreshAfterSettingsAsync(networkChanged: true);
+        _ = App.RefreshQuotaSettingsAsync(_mainWindow);
     }
 
     private void SaveNetworkButton_Click(object? sender, RoutedEventArgs e)
@@ -639,14 +885,14 @@ public partial class SettingsWindow : Window
 
         LocalProxyBox.Text = proxy;
         ChatGptBaseBox.Text = baseUrl;
-        Save(App.Settings with
+        if (!Save(App.Settings with
         {
             LocalProxyEnabled = enabled, LocalProxyAddress = proxy,
             ChatGptBaseUrl = baseUrl, ApprovedChatGptOrigin = approved
-        });
+        })) return;
         ShowNetworkMessage(App.Settings.ChatGptQuotaEnabled
             ? "网络设置已保存，正在重新读取 ChatGPT 配额。" : "网络设置已保存。", isError: false);
-        _ = _mainWindow?.RefreshAfterSettingsAsync(networkChanged: true);
+        _ = App.RefreshQuotaSettingsAsync(_mainWindow);
     }
 
     private void ShowNetworkMessage(string text, bool isError)
@@ -674,7 +920,7 @@ public partial class SettingsWindow : Window
         }
 
         days = DailyUsageRetention.Normalize(days);
-        Save(App.Settings with { HistoryRetentionDays = days });
+        if (!Save(App.Settings with { HistoryRetentionDays = days })) return;
         _ = UpdateHistoryAsync();
     }
 
@@ -700,6 +946,7 @@ public partial class SettingsWindow : Window
             var result = clear ? await App.ClearUsageHistoryAsync() : await App.RefreshUsageHistoryAsync();
 
             RefreshAboutPage();
+            BuildLiveSourceRows();
             if (result.SourceWarning is { } warning) HistoryStoreText.Text += " · " + warning;
         }
         catch (Exception exception)
@@ -716,13 +963,13 @@ public partial class SettingsWindow : Window
 
     private void AutoUpdateBox_Click(object? sender, RoutedEventArgs e)
     {
-        Save(App.Settings with { AutoUpdateCheck = AutoUpdateBox.IsChecked == true });
+        if (!Save(App.Settings with { AutoUpdateCheck = AutoUpdateBox.IsChecked == true })) return;
     }
 
     private void VibrancyBox_Click(object? sender, RoutedEventArgs e)
     {
         var enabled = VibrancyBox.IsChecked == true;
-        Save(App.Settings with { VibrancyEnabled = enabled });
+        if (!Save(App.Settings with { VibrancyEnabled = enabled })) return;
         GlassInteractionRow.IsEnabled = enabled;
         // 画笔和原生材质都要重来一遍：材质关掉时窗口退回纯色。
         App.ApplyTheme(App.Settings.UseDarkTheme);
@@ -733,7 +980,7 @@ public partial class SettingsWindow : Window
 
     private void GlassInteractionBox_Click(object? sender, RoutedEventArgs e)
     {
-        Save(App.Settings with { GlassInteractionEnabled = GlassInteractionBox.IsChecked == true });
+        if (!Save(App.Settings with { GlassInteractionEnabled = GlassInteractionBox.IsChecked == true })) return;
         _mainWindow?.RefreshVibrancy();
         ApplyShellStyle();
     }
@@ -742,13 +989,13 @@ public partial class SettingsWindow : Window
     {
         UpdateResult.IsVisible = true;
         var url = ManifestBox.Text?.Trim() ?? string.Empty;
-        if (url.Length > 0 && !Uri.TryCreate(url, UriKind.Absolute, out _))
+        if (url.Length > 0 && !UpdateManifestParser.TryGetAllowedUri(url, out _))
         {
-            UpdateResult.Text = "更新清单地址需要是完整的网址";
+            UpdateResult.Text = "仅允许 HTTPS 或本机回环 HTTP（开发测试）";
             return;
         }
 
-        Save(App.Settings with { ManifestUrl = url });
+        if (!Save(App.Settings with { ManifestUrl = url })) return;
         _availableUpdate = null;
         InstallUpdateButton.IsVisible = false;
         UpdateProgressBar.IsVisible = false;
@@ -765,9 +1012,9 @@ public partial class SettingsWindow : Window
         if (_updateBusy) return;
         UpdateResult.IsVisible = true;
         var url = ManifestBox.Text?.Trim() ?? string.Empty;
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        if (!UpdateManifestParser.TryGetAllowedUri(url, out _))
         {
-            UpdateResult.Text = "请先填写更新清单地址";
+            UpdateResult.Text = "请填写 HTTPS 或本机回环 HTTP 更新清单地址";
             return;
         }
 
@@ -779,11 +1026,11 @@ public partial class SettingsWindow : Window
         try
         {
             var result = await UpdateService.CheckAsync(url);
-            Save(App.Settings with
+            if (!Save(App.Settings with
             {
                 ManifestUrl = url,
                 UpdateLastCheckedUtc = DateTimeOffset.UtcNow
-            });
+            })) return;
 
             if (result.IsNewer)
             {
@@ -1014,7 +1261,7 @@ public partial class SettingsWindow : Window
             .Where(box => box.IsChecked == true && box.Tag is string)
             .Select(box => (string)box.Tag!)
             .ToArray();
-        Save(App.Settings with { ModelFilter = models });
+        if (!Save(App.Settings with { ModelFilter = models })) return;
         _mainWindow?.ApplyModelFilterAndRender();
         if (_mainWindow is null) App.RefreshWidgetSnapshot(force: true);
         UpdateFilterSummary();
@@ -1204,7 +1451,7 @@ public partial class SettingsWindow : Window
     private async void SyncEnabledBox_Click(object? sender, RoutedEventArgs e)
     {
         if (_loading) return;
-        Save(App.Settings with { UsageSyncEnabled = SyncEnabledBox.IsChecked == true });
+        if (!Save(App.Settings with { UsageSyncEnabled = SyncEnabledBox.IsChecked == true })) return;
         await SyncAndRefreshDevicePageAsync();
     }
 
@@ -1215,7 +1462,7 @@ public partial class SettingsWindow : Window
         var name = string.IsNullOrWhiteSpace(raw)
             ? null
             : raw.Length <= 48 ? raw : raw[..48];
-        Save(App.Settings with { DeviceName = name });
+        if (!Save(App.Settings with { DeviceName = name })) return;
         DeviceNameBox.Text = App.LocalDeviceName;
         await SyncAndRefreshDevicePageAsync();
     }
@@ -1239,7 +1486,7 @@ public partial class SettingsWindow : Window
                 return;
             }
 
-            Save(App.Settings with { UsageSyncFolder = path, UsageSyncEnabled = true });
+            if (!Save(App.Settings with { UsageSyncFolder = path, UsageSyncEnabled = true })) return;
             SyncEnabledBox.IsChecked = true;
             await SyncAndRefreshDevicePageAsync();
         }
@@ -1389,10 +1636,49 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private static void Save(CrossAppSettings settings)
+    private bool Save(CrossAppSettings settings)
     {
+        if (!App.SettingsStore.Save(settings))
+        {
+            SettingsPersistenceMessage.Text = App.SettingsStore.LastSaveError;
+            SettingsPersistenceMessage.IsVisible = true;
+            RestoreSavedControls();
+            return false;
+        }
         App.Settings = settings;
-        App.SettingsStore.Save(settings);
+        SettingsPersistenceMessage.IsVisible = false;
+        return true;
+    }
+
+    private void RestoreSavedControls()
+    {
+        var wasLoading = _loading;
+        _loading = true;
+        try
+        {
+            var s = App.Settings;
+            VisibleOnlyBox.IsChecked = s.RefreshOnlyWhenVisible;
+            KeepOnTopBox.IsChecked = s.KeepWindowOnTop;
+            MiniModeBox.IsChecked = s.MiniMode;
+            AutoUpdateBox.IsChecked = s.AutoUpdateCheck;
+            VibrancyBox.IsChecked = s.VibrancyEnabled;
+            GlassInteractionBox.IsChecked = s.GlassInteractionEnabled;
+            LocalProxyEnabledBox.IsChecked = s.LocalProxyEnabled;
+            ChatGptQuotaEnabledBox.IsChecked = s.ChatGptQuotaEnabled;
+            SyncEnabledBox.IsChecked = s.UsageSyncEnabled;
+            SelectInterval(s.NormalizedRefreshSeconds);
+            SelectFont(s.FontStyle);
+            SelectWidgetRange(CrossSettingsStore.NormalizeRange(s.WidgetRange));
+            SelectWindowCorner(s.WindowCorner);
+            SelectHistoryRetention(s.NormalizedHistoryRetentionDays);
+            RadiusSlider.Value = s.NormalizedCornerRadius;
+            OpacitySlider.Value = Math.Round(s.NormalizedOpacity * 100);
+            UpdateStyleLabels();
+            BuildLiveSourceRows();
+            BuildFilterList();
+            UpdateThemeButtons(s.UseDarkTheme);
+        }
+        finally { _loading = wasLoading; }
     }
 
     private void SelectWidgetRange(string key)

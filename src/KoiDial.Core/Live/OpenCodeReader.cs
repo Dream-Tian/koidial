@@ -224,7 +224,12 @@ internal static class OpenCodeReader
                         var read = ReadTokens(usage);
                         responses.Add(new LiveResponse("opencode:" + row.Id, LiveSources.OpenCode, agentId,
                             session.Id, rowModel ?? model, created, streamed.Value, read.Input, read.Cached,
-                            read.Write, read.Output, read.Reasoning, null, true));
+                            read.Write, read.Output, read.Reasoning, null, true)
+                        {
+                            ProviderId = ProviderMetadata.Read(data) ?? ProviderMetadata.Read(modelObject),
+                            FastMode = ProviderMetadata.Fast(data),
+                            CacheWrite1hInputTokens = Math.Min(read.Write, ProviderMetadata.CacheWrite1h(usage))
+                        });
                     }
 
                     var finish = LiveJson.String(data, "finish");
@@ -243,7 +248,12 @@ internal static class OpenCodeReader
                     var read = ReadTokens(usage);
                     responses.Add(new LiveResponse("opencode:" + row.Id, LiveSources.OpenCode, agentId,
                         session.Id, rowModel ?? model, start, end, read.Input, read.Cached, read.Write,
-                        read.Output, read.Reasoning, null, true));
+                        read.Output, read.Reasoning, null, true)
+                    {
+                        ProviderId = ProviderMetadata.Read(data) ?? ProviderMetadata.Read(modelObject),
+                        FastMode = ProviderMetadata.Fast(data),
+                        CacheWrite1hInputTokens = Math.Min(read.Write, ProviderMetadata.CacheWrite1h(usage))
+                    });
                 }
                 else if (type == "idle")
                 {

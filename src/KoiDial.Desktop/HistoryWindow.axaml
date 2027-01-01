@@ -257,8 +257,23 @@
         <Grid RowDefinitions="36,30,Auto">
           <Border Grid.Row="0" Padding="12,0,8,0"
                   BorderBrush="{DynamicResource AppBorderBrush}" BorderThickness="0,0,0,1">
-            <Grid ColumnDefinitions="Auto,Auto,*,Auto">
-              <Button x:Name="ProviderTableTab" Classes="tableTab active" Tag="provider"
+            <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto">
+              <Button x:Name="SourceTableTab" Classes="tableTab active" Tag="source"
+                      Click="BreakdownTab_Click" AutomationProperties.Name="按工具查看">
+                <Grid Height="36" RowDefinitions="*,2">
+                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <TextBlock Text="工具" FontSize="12" FontWeight="SemiBold" />
+                    <Border Background="{DynamicResource AppSegmentBrush}" CornerRadius="4"
+                            Padding="5,1" VerticalAlignment="Center">
+                      <TextBlock x:Name="SourceTableCountText" Text="0" FontSize="10"
+                                 Foreground="{DynamicResource AppMutedBrush}" />
+                    </Border>
+                  </StackPanel>
+                  <Border x:Name="SourceTabIndicator" Grid.Row="1"
+                          Background="{DynamicResource AppTextBrush}" CornerRadius="1" />
+                </Grid>
+              </Button>
+              <Button x:Name="ProviderTableTab" Grid.Column="1" Classes="tableTab" Margin="16,0,0,0" Tag="provider"
                       Click="BreakdownTab_Click" AutomationProperties.Name="按供应商查看">
                 <Grid Height="36" RowDefinitions="*,2">
                   <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
@@ -270,11 +285,11 @@
                     </Border>
                   </StackPanel>
                   <Border x:Name="ProviderTabIndicator" Grid.Row="1"
-                          Background="{DynamicResource AppTextBrush}" CornerRadius="1" />
+                          Background="{DynamicResource AppTextBrush}" CornerRadius="1" IsVisible="False" />
                 </Grid>
               </Button>
-              <Button x:Name="ModelTableTab" Grid.Column="1" Classes="tableTab" Tag="model"
-                      Margin="18,0,0,0" Click="BreakdownTab_Click" AutomationProperties.Name="按模型查看">
+              <Button x:Name="ModelTableTab" Grid.Column="2" Classes="tableTab" Tag="model"
+                      Margin="16,0,0,0" Click="BreakdownTab_Click" AutomationProperties.Name="按模型查看">
                 <Grid Height="36" RowDefinitions="*,2">
                   <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                     <TextBlock Text="模型" FontSize="12" FontWeight="SemiBold" />
@@ -288,7 +303,7 @@
                           Background="{DynamicResource AppTextBrush}" CornerRadius="1" IsVisible="False" />
                 </Grid>
               </Button>
-              <TextBlock Grid.Column="3" Text="按当前筛选统计 · 点击表头排序"
+              <TextBlock Grid.Column="4" Text="按当前筛选统计 · 点击表头排序"
                          FontSize="10" Foreground="{DynamicResource AppMutedBrush}"
                          HorizontalAlignment="Right" VerticalAlignment="Center" />
             </Grid>
@@ -296,7 +311,7 @@
 
           <Grid Grid.Row="1" Margin="16,0,10,0"
                 ColumnDefinitions="2.3*,1*,1.05*,1*,1.1*,1.1*,1.15*">
-            <TextBlock x:Name="BreakdownNameHeader" Text="供应商" FontSize="10"
+            <TextBlock x:Name="BreakdownNameHeader" Text="工具" FontSize="10"
                        Foreground="{DynamicResource AppMutedBrush}" VerticalAlignment="Center" />
             <Button x:Name="SortRequestsButton" Grid.Column="1" Classes="tableHeader sorted"
                     Tag="Requests" Click="BreakdownSort_Click" ToolTip.Tip="按请求数排序"

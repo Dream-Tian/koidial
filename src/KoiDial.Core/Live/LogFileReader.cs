@@ -8,7 +8,7 @@ namespace KoiDial.Live;
 // Position 永远停在已提交行的末尾。跨帧的半行只记帧起点和帧内跳过的字节，不落盘文本。
 internal sealed record LogCheckpoint(HistoryFileCursor File, long CreatedTicks, string Fingerprint,
     long Position, int Skip, long LineNumber, string? Parser, LiveAgent? Agent, long MalformedFrames,
-    long MalformedLines, bool ParentLinkChecked = false);
+    long MalformedLines, bool ParentLinkChecked = false, int ParserRevision = 0);
 
 internal sealed class LogFileReader
 {

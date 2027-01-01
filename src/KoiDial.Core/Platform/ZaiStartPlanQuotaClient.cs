@@ -29,7 +29,15 @@ public sealed record ZaiStartPlanQuotaSnapshot(
     string ProviderLabel,
     string? PlanName,
     IReadOnlyList<ZaiStartPlanQuotaBucket> Buckets,
-    long CapturedAtUnixSeconds);
+    long CapturedAtUnixSeconds)
+{
+    public ZaiStartPlanQuotaSnapshot? ActiveAt(long now)
+    {
+        var active = Buckets.Where(b => b.ExpiresAtUnixSeconds is { } until ? until > now :
+            CapturedAtUnixSeconds > 0 && CapturedAtUnixSeconds <= now && now - CapturedAtUnixSeconds < 86400).ToArray();
+        return active.Length == 0 ? null : this with { Buckets = active };
+    }
+}
 
 /// <summary>
 /// 读取 ZCode 最近一次查询 Start Plan 额度时写进本机日志的 billing/balance 响应。
@@ -46,6 +54,8 @@ public sealed class ZaiStartPlanQuotaClient
     private const string BigModelProviderId = "account:bigmodel-start-plan";
     private const int MaxLogFilesToScan = 7;
     private readonly string _logDirectory;
+    private readonly object _lock = new();
+    private readonly Dictionary<string, (long Size, DateTime Stamp, ZaiStartPlanQuotaSnapshot[] Rows)> _cache = [];
 
     public ZaiStartPlanQuotaClient(string? userHome = null)
     {
@@ -55,47 +65,47 @@ public sealed class ZaiStartPlanQuotaClient
 
     public string LogDirectory => _logDirectory;
 
-    /// <summary>按日志日期从新到旧找最近一条可解析的 Start Plan 余额记录。</summary>
-    public ZaiStartPlanQuotaSnapshot? ReadLatest()
-    {
-        if (!Directory.Exists(_logDirectory)) return null;
+    public ZaiStartPlanQuotaSnapshot? ReadLatest() => ReadLatestPerProvider().FirstOrDefault();
 
-        string[] files;
+    /// <summary>每个区域独立取最后一次成功响应；空余额是有效结果，不能回退到旧套餐。</summary>
+    public IReadOnlyList<ZaiStartPlanQuotaSnapshot> ReadLatestPerProvider()
+    {
+        lock (_lock) return ReadSnapshots();
+    }
+
+    private IReadOnlyList<ZaiStartPlanQuotaSnapshot> ReadSnapshots()
+    {
+        var found = new Dictionary<string, ZaiStartPlanQuotaSnapshot>(StringComparer.Ordinal);
         try
         {
-            files = Directory.GetFiles(_logDirectory, "*.log")
-                .OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
-                .Take(MaxLogFilesToScan)
-                .ToArray();
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-
-        foreach (var file in files)
-        {
-            try
+            if (!Directory.Exists(_logDirectory)) return [];
+            var files = Directory.GetFiles(_logDirectory, "*.log").OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
+                .Take(MaxLogFilesToScan).ToArray();
+            foreach (var old in _cache.Keys.Except(files).ToArray()) _cache.Remove(old);
+            foreach (var file in files)
             {
-                // ZCode 可能正在写当前这一行，使用共享读模式；损坏的行留给后面的日期重试。
-                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete);
-                using var reader = new StreamReader(stream);
-                ZaiStartPlanQuotaSnapshot? latest = null;
-                while (reader.ReadLine() is { } line)
+                try
                 {
-                    if (TryParseLine(line, out var snapshot)) latest = snapshot;
+                    var meta = new FileInfo(file);
+                    var size = meta.Length;
+                    var stamp = meta.LastWriteTimeUtc;
+                    if (!_cache.TryGetValue(file, out var cached) || size != cached.Size || stamp != cached.Stamp)
+                    {
+                        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        using var reader = new StreamReader(stream);
+                        var day = new Dictionary<string, ZaiStartPlanQuotaSnapshot>(StringComparer.Ordinal);
+                        while (reader.ReadLine() is { } line)
+                            if (TryParseLine(line, out var row) && row is not null) day[row.ProviderLabel] = row;
+                        cached = _cache[file] = (size, stamp, day.Values.ToArray());
+                    }
+                    foreach (var row in cached.Rows) found.TryAdd(row.ProviderLabel, row);
+                    if (found.Count == 2) break;
                 }
-
-                if (latest is not null) return latest;
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                // 单个日志文件读不了就继续找更早的。
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
         }
-
-        return null;
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return found.Values.OrderByDescending(row => row.CapturedAtUnixSeconds).ToArray();
     }
 
     /// <summary>解析一行 ZCode 日志；不是 Start Plan 的余额记录时返回 false。</summary>
@@ -132,13 +142,15 @@ public sealed class ZaiStartPlanQuotaClient
                 var total = ReadNumber(item, "total_units");
                 var used = ReadNumber(item, "used_units");
                 var remaining = ReadNumber(item, "remaining_units");
-                if (total is null && used is null && remaining is null) continue;
+                if ((total.HasValue ? 1 : 0) + (used.HasValue ? 1 : 0) + (remaining.HasValue ? 1 : 0) < 2
+                    || total < 0 || used < 0 || remaining < 0) continue;
 
                 // 接口一般三个都给；缺一个时用另外两个补齐，避免显示成 0 或负数。
                 total ??= (used ?? 0) + (remaining ?? 0);
                 used ??= Math.Max(0, total.Value - (remaining ?? 0));
                 remaining ??= Math.Max(0, total.Value - used.Value);
 
+                if (!(total > 0)) continue;
                 var name = ReadString(item, "show_name");
                 if (string.IsNullOrWhiteSpace(name)) name = ReadFirstModelCapability(item);
                 if (string.IsNullOrWhiteSpace(name)) name = "额度";
@@ -153,7 +165,7 @@ public sealed class ZaiStartPlanQuotaClient
                     expires));
             }
 
-            if (buckets.Count == 0) return false;
+            // A successful empty balance snapshot supersedes old logs; never resurrect a previous grant.
 
             var capturedAt = ReadEpochSeconds(data, "server_time") ?? ReadLogTimestamp(line) ?? 0;
             snapshot = new ZaiStartPlanQuotaSnapshot(
@@ -211,17 +223,18 @@ public sealed class ZaiStartPlanQuotaClient
     private static double? ReadNumber(JsonElement element, string name)
     {
         if (!element.TryGetProperty(name, out var value)) return null;
-        if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number)) return number;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number)) return double.IsFinite(number) ? number : null;
         if (value.ValueKind == JsonValueKind.String &&
             double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out number))
-            return number;
+            return double.IsFinite(number) ? number : null;
         return null;
     }
 
     private static long? ReadEpochSeconds(JsonElement element, string name)
     {
         var number = ReadNumber(element, name);
-        return number is { } seconds && seconds > 0 && seconds < long.MaxValue ? (long)seconds : null;
+        if (number > 100_000_000_000) number /= 1000;
+        return number is > 0 and <= 253402300799 ? (long)number.Value : null;
     }
 
     private static long? ReadLogTimestamp(string line)

@@ -295,7 +295,13 @@ internal sealed class DshSessionParser : ILiveSessionParser
                 output,
                 0,
                 null,
-                true));
+                true)
+            {
+                ProviderId = ProviderMetadata.Read(data) ??
+                    (LiveJson.TryObject(message, "source", out var route) ? ProviderMetadata.Read(route) : null),
+                FastMode = ProviderMetadata.Fast(data),
+                CacheWrite1hInputTokens = Math.Min(cacheWrite, ProviderMetadata.CacheWrite1h(usage))
+            });
 
             if (model is not null)
             {

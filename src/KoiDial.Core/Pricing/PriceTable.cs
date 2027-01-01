@@ -79,7 +79,7 @@ public sealed class PriceTable
 
     /// <summary>
     /// 用 <see cref="LiveResponse"/> 的 token 字段算一条响应的 API 等价费用。
-    /// LiveResponse 没带 provider / fast / 1h cache-write 信息，因此这些都按 0/false 处理。
+    /// 明确记录的供应商、Fast 及 1h 缓存写入参与计价；缺失字段保持兼容默认。
     /// </summary>
     public long? CostMicroUsd(LiveResponse response)
     {
@@ -88,10 +88,10 @@ public sealed class PriceTable
             response.InputTokens,
             response.CachedInputTokens,
             response.CacheWriteInputTokens,
-            0,
+            response.CacheWrite1hInputTokens,
             response.OutputTokens,
             response.ReasoningTokens);
-        return CostMicroUsd(response.Model, null, tokens, response.EndMs, fast: false);
+        return CostMicroUsd(response.Model, response.ProviderId, tokens, response.EndMs, fast: response.FastMode == true);
     }
 
     /// <summary>按解析结果找模型条目；免费模型和"没有该速度档价格"的已解析模型都可能返回同一个条目。</summary>

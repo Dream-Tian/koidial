@@ -456,6 +456,69 @@ public sealed class ZCodeReaderTests : IDisposable
     }
 
     [Fact]
+    public async Task Supplier_peak_revision_rebuilds_archived_responses_without_original_database()
+    {
+        var path = DbPath(_home);
+        var t = _home.Now - 5000;
+        using (var db = Open(path))
+        {
+            CreateSchema(db);
+            InsertSession(db, "sess-1", null, "/work/fixture", t, t + 3000);
+            InsertUsage(db, "r1", "sess-1", t, t + 3000, 3000, 100, 600, 0, 0, 0);
+        }
+        using (var first = Reader())
+        {
+            await History(first).RefreshAsync(Only, 0);
+            Assert.Contains(await first.ReadDailyPeakSamplesAsync(), item => item.Scope == HistoryPeakScopes.Supplier);
+        }
+        File.Delete(path);
+        using (var db = Open(Path.Combine(_home.Root, "usage-history.sqlite3")))
+        {
+            Exec(db, """
+                UPDATE metadata SET value='1' WHERE name='peak_revision';
+                DELETE FROM daily_peaks;
+                """);
+        }
+        using var migrated = Reader();
+        var result = await History(migrated).RefreshAsync(Only, 0);
+        Assert.Equal(600, Assert.Single(result.Rows).OutputTokens);
+        var peaks = await migrated.ReadDailyPeakSamplesAsync();
+        var supplier = Assert.Single(peaks.Where(item => item.Scope == HistoryPeakScopes.Supplier));
+        Assert.Equal("zai", supplier.Model);
+        Assert.Equal(200, supplier.Speed, 4);
+        Assert.Contains(peaks, item => item.Scope == HistoryPeakScopes.SourceSupplier && item.SourceId == LiveSources.ZCode);
+    }
+
+    [Fact]
+    public async Task Deleted_database_sessions_keep_history_but_leave_live_projection_and_reappearing_ids_update()
+    {
+        var path = DbPath(_home);
+        var t = _home.Now - 5000;
+        using var db = Open(path);
+        CreateSchema(db);
+        InsertSession(db, "sess-1", null, "/work/fixture", t, t + 1200);
+        InsertUsage(db, "r1", "sess-1", t, t+1000, 1000, 100, 20, 0, 0, 0);
+        InsertUsage(db, "r2", "sess-1", t, t+1000, 1000, 100, 20, 0, 0, 0);
+        _home.SetMtime(path, _home.Now);
+        using var reader = Reader();
+        var history = History(reader);
+        Assert.Equal(40, (await history.RefreshAsync(Only,0)).Rows.Sum(r=>r.OutputTokens));
+        Assert.NotEmpty(await reader.ReadDailyPeakSamplesAsync());
+        Exec(db,"DELETE FROM model_usage WHERE id='r1'");
+        _home.SetMtime(path,_home.Now+1000);
+        Assert.Equal(40,(await history.RefreshAsync(Only,0)).Rows.Sum(r=>r.OutputTokens));
+        Assert.Single((await reader.ReadLiveAsync(_home.Now+2000,Only)).Responses);
+        InsertUsage(db,"r1","sess-1",t,t+1000,1000,100,30,0,0,0);
+        _home.SetMtime(path,_home.Now+3000);
+        Assert.Equal(50,(await history.RefreshAsync(Only,0)).Rows.Sum(r=>r.OutputTokens));
+        Exec(db,"DROP TABLE model_usage");
+        _home.SetMtime(path,_home.Now+4000);
+        var failed = await history.RefreshAsync(Only,0);
+        Assert.Equal(50,failed.Rows.Sum(r=>r.OutputTokens));
+        Assert.Contains("ZCode",failed.SourceWarning);
+    }
+
+    [Fact]
     public async Task ZCode_database_without_required_tables_is_ignored_without_throwing()
     {
         var dbPath = DbPath(_home);

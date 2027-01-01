@@ -8,6 +8,8 @@ using Avalonia.Threading;
 using KoiDial;
 using KoiDial.History;
 using KoiDial.Settings;
+using KoiDial.Platform;
+using System.Reflection;
 
 internal static class Program
 {
@@ -52,6 +54,7 @@ internal static class Program
         var main = new MainWindow();
         main.ApplyUpdatedHistory(snapshot, false);
         var settings = new SettingsWindow(main);
+        CheckQuotaPage(main, settings);
         settings.ShowTab("Filter");
         Check(main.ModelsForToday().Count == 2, "远端独有模型");
         Check(Text(main, "MiniTokensText") == "300", "未筛选");
@@ -79,7 +82,7 @@ internal static class Program
         Check(Text(history, "OutputValueText") == "40", "今天");
         Select(history, "SourceBox", "codex");
         Check(Text(history, "OutputValueText") == "20", "来源");
-        Check(Text(history, "ProviderTableCountText") == "1" && Text(history, "ModelTableCountText") == "1",
+        Check(Text(history, "SourceTableCountText") == "1" && Text(history, "ModelTableCountText") == "1",
             "供应商和模型明细表跟随来源筛选");
         Select(history, "DeviceBox", remoteId);
         Click(history, "RangeYesterdayButton");
@@ -156,6 +159,98 @@ internal static class Program
         Console.WriteLine("部分可读、快照较早、恢复与重试通过");
         history.Close();
         App.HistoryReader.Dispose();
+    }
+
+    private static void CheckQuotaPage(MainWindow main, SettingsWindow settings)
+    {
+        main.ShowPage("Quota");
+        settings.ShowTab("Plans");
+        Check(Find<Button>(main,"QuotaProvidersButton").IsEnabled && Find<StackPanel>(settings,"GeneralPage").IsVisible, "配额页的供应商管理入口");
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var render = typeof(MainWindow).GetMethod("RenderQuotaPage", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var quota = Find<StackPanel>(main, "QuotaList");
+        string[] Titles() => quota.Children.OfType<TextBlock>().Select(t => t.Text ?? "").ToArray();
+        var b = new ZaiStartPlanQuotaBucket("GLM hidden", "token", 100, 65.6, 34.4, now);
+        var grant = new ZaiStartPlanQuotaSnapshot("Z.ai", "ZCODE WEEKEND BUILD", [b], now - 86400);
+        var kimi = new CodingPlanResult("Kimi Code", [new("每周", 0, now + 600)]);
+        var mini = new CodingPlanResult("MiniMax M Plan", [new("5 小时", 100, now + 1200)]);
+        void Draw(params CodingPlanResult[] plans) => render.Invoke(main, [null, new[] {grant}, plans, now]);
+        Draw(kimi, mini);
+        Check(Titles().SequenceEqual(["Kimi Code","MiniMax M Plan"]), "多供应商并列且隐藏整块过期 Start Plan");
+        Check(Text(main,"QuotaPageSummary") == "2 份有效配额", "摘要不含已过期卡片");
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var a = kimi with { AccountId = "personal", AccountName = "个人", CheckedAtUnixSeconds = now, EndsOn = today.AddDays(7) };
+        var b2 = kimi with { AccountId = "work", AccountName = "工作", CheckedAtUnixSeconds = now - 40,
+            Windows = [new("每周", 80, now + 1200)], EndsOn = today.AddDays(-1) };
+        Draw(a,b2);
+        Check(Titles().Contains("Kimi Code · 个人") && Titles().Contains("Kimi Code · 工作")
+            && Titles().Any(t => t.Contains("7 天后到期") && t.Contains("更新"))
+            && Titles().Any(t => t.Contains("已过，请核对")), "同供应商账号独立展示、不同更新时间、手动到期提醒");
+        Capture(main,"quota-multi",560,360);
+        Draw(new CodingPlanResult("MiniMax M Plan", [new("5 小时", 20, now)]));
+        Check(Titles().Length == 1 && Titles()[0].StartsWith("暂无有效配额") && Text(main,"QuotaPageSummary") == "",
+            "全过期清空标题、摘要和卡片");
+        Check(Find<ComboBox>(settings,"PlanProviderBox").Items.Count == 6 && Find<TextBox>(settings,"PlanKeyBox").PasswordChar != '\0',
+            "连接入口提供地区选择和掩码输入");
+        var dir = Directory.CreateDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".zcode","v2","logs"));
+        File.WriteAllText(Path.Combine(dir.FullName,"quota.log"), "[info] billing/balance 请求完成 {\"providerId\":\"account:zai-start-plan\",\"code\":0,\"payload\":{\"code\":0,\"data\":{\"balances\":[{\"total_units\":100,\"used_units\":65.6,\"expires_at\":1700000000}]}}}");
+        var original = App.Settings;
+        App.Settings = original with { ExplicitlyEnabledLiveSources = ["zcode"] };
+        var task = (Task)typeof(MainWindow).GetMethod("ReadQuotaAsync",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(main,[false])!;
+        WaitFor(() => task.IsCompleted); task.GetAwaiter().GetResult();
+        Check(Titles().Single().StartsWith("暂无有效配额"), "正常刷新入口不恢复过期的本地额度");
+        App.Settings = original;
+        CheckAccountEditor();
+        App.Settings = original;
+        main.ShowPage("Now");
+        Console.WriteLine("实际配额页：多供应商、过期边界、正常刷新、空态和设置入口通过");
+    }
+
+    private static void CheckAccountEditor()
+    {
+        var original = App.Settings;
+        App.Settings = original with { CodingPlanAccounts = [], CodingPlanProviders = [] };
+        var fakeKeys = new System.Collections.Concurrent.ConcurrentDictionary<string,string>();
+        Action<string,string?> writer = (id,key) =>
+        {
+            if (key is null) fakeKeys.TryRemove(id,out _);
+            else fakeKeys[id] = key;
+        };
+        var ctor = typeof(SettingsWindow).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic,
+            null,[typeof(MainWindow),typeof(Action<string,string>)],null)!;
+        var settings = (SettingsWindow)ctor.Invoke([null,writer]);
+        settings.ShowTab("Plans");
+        var box = Find<ComboBox>(settings,"PlanAccountBox");
+        var name = Find<TextBox>(settings,"PlanAccountNameBox");
+        var key = Find<TextBox>(settings,"PlanKeyBox");
+        var date = Find<TextBox>(settings,"PlanExpiryBox");
+        var block = Find<StackPanel>(settings,"CodingPlanSettings");
+        void Save() { Click(settings,"ConnectPlanButton"); WaitFor(() => block.IsEnabled); }
+        void Add(string label,string fakeKey)
+        {
+            box.SelectedIndex = 0;
+            name.Text = label; key.Text = fakeKey; date.Text = "2031-01-01";
+            Save();
+        }
+        Add("个人","fixture-one");
+        Add("工作","fixture-two");
+        var accounts = App.Settings.EffectiveCodingPlanAccounts.ToArray();
+        Check(accounts.Length == 2 && accounts.Select(a => a.ProviderId).Distinct().Count() == 1 &&
+            fakeKeys.Count == 2 && fakeKeys[accounts[0].Id] == "fixture-one" && fakeKeys[accounts[1].Id] == "fixture-two",
+            "设置页能够给同一供应商添加两个账号");
+        box.SelectedIndex = 1;
+        Check(!Find<ComboBox>(settings,"PlanProviderBox").IsEnabled && string.IsNullOrEmpty(key.Text), "编辑账号不显示或跨供应商转移原密钥");
+        name.Text = "私人"; date.Text = "bad-date"; Save();
+        Check(App.Settings.EffectiveCodingPlanAccounts[0].Name == "个人", "到期日格式校验");
+        date.Text = "2031-02-01"; Save();
+        Check(App.Settings.EffectiveCodingPlanAccounts[0].Name == "私人" &&
+            fakeKeys[accounts[0].Id] == "fixture-one", "只修改备注和到期日会保留原密钥");
+        Click(settings,"RemovePlanButton"); WaitFor(() => block.IsEnabled);
+        Check(App.Settings.EffectiveCodingPlanAccounts.Single().Id == accounts[1].Id &&
+            fakeKeys.Count == 1 && fakeKeys.ContainsKey(accounts[1].Id), "删除账号不影响同供应商另一个账号");
+        App.Settings = original;
+        App.SettingsStore.Save(original);
+        settings.Close();
     }
 
     private static T Find<T>(Window window, string name) where T : Control =>

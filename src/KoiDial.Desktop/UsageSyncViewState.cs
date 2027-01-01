@@ -74,7 +74,12 @@ internal sealed record SyncStatus(SyncCondition Condition, string Title, string 
     {
         if (device.UpdatedAtMs <= 0 || !DailyUsageTime.TryLocalDay(device.UpdatedAtMs, out _)) return "更新时间未知";
         if (device.UpdatedAtMs > now + ClockToleranceMs) return "请核对设备时间";
-        return UsageSyncQuotaData.IsSnapshotStale(device.UpdatedAtMs, now) ? "超过 24 小时未更新" : null;
+        if (device.HeartbeatAtMs is { } heartbeat)
+        {
+            if (heartbeat > now + ClockToleranceMs) return "请核对设备时间";
+            return now - heartbeat > 60 * 60_000L ? "超过 1 小时未收到设备心跳" : null;
+        }
+        return UsageSyncQuotaData.IsSnapshotStale(device.UpdatedAtMs, now) ? "旧版快照超过 24 小时未更新" : null;
     }
 
     public static SyncStatus Describe(CrossAppSettings settings, UsageSyncViewState? state, long now)
@@ -98,13 +103,13 @@ internal sealed record SyncStatus(SyncCondition Condition, string Title, string 
         var write = state.WroteLocal ? "已写入本机快照" : "本机快照未变";
         var detail = $"{check} · {write}";
         var older = state.Devices.Count(d => d.DeviceId != state.LocalDeviceId && AgeNote(d, now) is not null);
-        var ageNote = older == 0 ? "" : "部分设备的快照较早或时间异常，仍计入统计。";
+        var ageNote = older == 0 ? "" : "部分设备心跳缺失、旧版快照较早或时间异常，仍计入统计。";
         if (state.Warnings.Count > 0)
             return new(SyncCondition.Partial, $"部分同步 · {scope}", scope, $"{check} · {last}",
                 $"{state.Warnings.Count} 个文件无法读取，已跳过。{ageNote}");
         if (older != 0)
             return new(SyncCondition.Older, $"快照待核对 · {scope}", scope, detail,
-                ageNote + "没有新用量时快照不会改写。");
+                ageNote + "新版本每 15 分钟发布轻量心跳，无新用量时不改写日报；旧版仍按快照判断。");
         if (!state.HasRemoteDevices)
             return new(SyncCondition.LocalOnly, "仅本机", local, detail, "尚未读到其他设备的快照。请确认各台设备选择了同一个共享文件夹。");
         return new(SyncCondition.Complete, $"已同步 {scope}", scope, detail);

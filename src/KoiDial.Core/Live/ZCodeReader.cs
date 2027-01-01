@@ -160,7 +160,7 @@ internal static class ZCodeReader
             command.Transaction = transaction;
             command.CommandText = """
                 SELECT id,session_id,model_id,status,started_at,completed_at,duration_ms,
-                       input_tokens,output_tokens,reasoning_tokens,cache_creation_input_tokens,cache_read_input_tokens
+                       input_tokens,output_tokens,reasoning_tokens,cache_creation_input_tokens,cache_read_input_tokens,provider_id
                 FROM model_usage
                 """;
             using var reader = command.ExecuteReader();
@@ -197,7 +197,7 @@ internal static class ZCodeReader
                 responses.Add(new LiveResponse(
                     "zcode:" + id, LiveSources.ZCode, agent.Id, agent.SessionId, model,
                     start, end.Value, input, Math.Min(input, Token(reader, 11)), Math.Min(input, Token(reader, 10)),
-                    output, Math.Min(output, Token(reader, 9)), null, true));
+                    output, Math.Min(output, Token(reader, 9)), null, true) { ProviderId = ProviderMetadata.Normalize(Text(reader,12)) });
             }
         }
 

@@ -145,6 +145,7 @@ public sealed class DailyUsageStore
                 {
                     SourceId = (row.SourceId ?? string.Empty).Trim(),
                     Model = row.Model ?? string.Empty,
+                    ProviderId = KoiDial.Live.ProviderMetadata.Normalize(row.ProviderId),
                     Requests = NonNegative(row.Requests),
                     InputTokens = NonNegative(row.InputTokens),
                     CachedInputTokens = NonNegative(row.CachedInputTokens),

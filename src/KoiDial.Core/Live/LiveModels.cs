@@ -32,7 +32,12 @@ public sealed record LiveResponse(
     long OutputTokens,
     long ReasoningTokens,
     long? FirstContentMs,
-    bool Final);
+    bool Final)
+{
+    public string? ProviderId { get; init; }
+    public bool? FastMode { get; init; }
+    public long CacheWrite1hInputTokens { get; init; }
+}
 
 /// <summary>一个本机会话文件当下的状态。</summary>
 public sealed record LiveAgent(
@@ -180,12 +185,15 @@ public sealed record LiveSourceInfo(string Id, string DisplayName, string BrushK
 /// <summary>本地日界线的唯一实现，Reader 和 UI 用同一个起点才不会差一小时。</summary>
 public static class LiveTime
 {
-    public static long LocalDayStartMs(long nowMs)
+    public static long LocalDayStartMs(long nowMs) => LocalDayStartMs(nowMs, TimeZoneInfo.Local);
+
+    internal static long LocalDayStartMs(long nowMs, TimeZoneInfo zone)
     {
         var local = TimeZoneInfo.ConvertTimeFromUtc(
-            DateTimeOffset.FromUnixTimeMilliseconds(nowMs).UtcDateTime, TimeZoneInfo.Local);
-        var offset = TimeZoneInfo.Local.GetUtcOffset(local);
-        return new DateTimeOffset(local.Date, offset).ToUnixTimeMilliseconds();
+            DateTimeOffset.FromUnixTimeMilliseconds(nowMs).UtcDateTime, zone);
+        var midnight = DateTime.SpecifyKind(local.Date, DateTimeKind.Unspecified);
+        var offset = zone.GetUtcOffset(midnight);
+        return new DateTimeOffset(midnight, offset).ToUnixTimeMilliseconds();
     }
 }
 

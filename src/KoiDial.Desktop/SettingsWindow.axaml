@@ -15,8 +15,8 @@
         WindowStartupLocation="CenterScreen">
   <Grid>
   <Border x:Name="ShellBorder" Classes="shell" Padding="14,12">
-    <Grid RowDefinitions="Auto,*">
-      <Border Grid.Row="0" Grid.RowSpan="2" Classes="frame" />
+    <Grid RowDefinitions="Auto,Auto,*">
+      <Border Grid.Row="0" Grid.RowSpan="3" Classes="frame" />
       <Grid ColumnDefinitions="Auto,*,Auto" Margin="8,10,8,0">
         <StackPanel Spacing="1" VerticalAlignment="Center">
           <TextBlock Classes="title" FontSize="17" Text="设置" />
@@ -38,7 +38,8 @@
         </Button>
       </Grid>
 
-      <ScrollViewer x:Name="PageScroll" Grid.Row="1" Margin="8,10,8,8" HorizontalScrollBarVisibility="Disabled" Padding="0,0,4,0">
+      <TextBlock x:Name="SettingsPersistenceMessage" Grid.Row="1" Margin="8,8,8,0" TextWrapping="Wrap" Foreground="{DynamicResource AppOrangeBrush}" IsVisible="False" />
+      <ScrollViewer x:Name="PageScroll" Grid.Row="2" Margin="8,10,8,8" HorizontalScrollBarVisibility="Disabled" Padding="0,0,4,0">
         <Grid>
           <StackPanel x:Name="SourcePage" Spacing="8">
             <Border Classes="group" Padding="12,10">
@@ -134,7 +135,7 @@
                   <StackPanel Spacing="1">
                     <TextBlock Text="使用本地代理" Foreground="{DynamicResource AppTextBrush}" />
                     <TextBlock Classes="muted" TextWrapping="Wrap"
-                               Text="只影响 KoiDial 的联网请求（ChatGPT 配额与更新），不改系统代理。代理软件需要开着并开启 HTTP 代理端口。" />
+                               Text="只影响 KoiDial 的联网请求（配额与更新），不改系统代理。代理软件需要开着并开启 HTTP 代理端口。" />
                   </StackPanel>
                   <CheckBox x:Name="LocalProxyEnabledBox" Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center"
                             Click="LocalProxyEnabledBox_Click" />
@@ -147,7 +148,7 @@
                   <StackPanel Spacing="2">
                     <TextBlock Text="读取 ChatGPT 配额" Foreground="{DynamicResource AppTextBrush}" />
                     <TextBlock Classes="muted" TextWrapping="Wrap"
-                               Text="关闭后停止查询配额和同步配额明细，仍保留本机用量统计。" />
+                               Text="关闭后停止查询和同步 ChatGPT 配额，仍保留本机用量统计。" />
                   </StackPanel>
                   <CheckBox x:Name="ChatGptQuotaEnabledBox" Grid.Column="1" Margin="12,0,0,0"
                             VerticalAlignment="Center" Click="ChatGptQuotaEnabledBox_Click" />
@@ -165,6 +166,28 @@
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
                   <Button x:Name="SaveNetworkButton" Classes="action" Content="保存网络设置" Click="SaveNetworkButton_Click" />
                 </StackPanel>
+              </StackPanel>
+            </Border>
+            <Border Classes="group" Padding="12,10">
+              <StackPanel x:Name="CodingPlanSettings" Spacing="8">
+                <TextBlock x:Name="PlanAccountHeading" Classes="section-title" Text="Coding Plan 供应商与账号" />
+                <TextBlock Classes="muted" TextWrapping="Wrap" Text="同一供应商可以连接多个账号；各账号独立查询。订阅 Key 仅保存在本机系统凭据库。" />
+                <TextBlock Text="管理账号" Classes="muted" />
+                <ComboBox x:Name="PlanAccountBox" HorizontalAlignment="Stretch" />
+                <TextBlock Text="供应商与地区" Classes="muted" />
+                <ComboBox x:Name="PlanProviderBox" HorizontalAlignment="Stretch" />
+                <TextBlock x:Name="PlanHostHint" Classes="muted" TextWrapping="Wrap" />
+                <TextBox x:Name="PlanAccountNameBox" Classes="field" MaxLength="32" Watermark="账号备注，例如：个人 / 工作" />
+                <TextBox x:Name="PlanKeyBox" Classes="field" MaxLength="2048" PasswordChar="●" Watermark="该账号的订阅 Key" />
+                <TextBlock Classes="muted" Text="套餐到期日（可选）" />
+                <TextBox x:Name="PlanExpiryBox" Classes="field" MaxLength="10" Watermark="yyyy-MM-dd" />
+                <TextBlock Classes="muted" TextWrapping="Wrap" Text="手动记录所属套餐的实际到期日；不会把 5 小时 / 周窗口的重置日视为订阅到期。提前 7 天在配额页提示。" />
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                  <Button x:Name="RemovePlanButton" Classes="action" Content="移除账号" Click="RemovePlan_Click" />
+                  <Button x:Name="RefreshPlanButton" Classes="action" Content="刷新此账号" Click="RefreshPlan_Click" />
+                  <Button x:Name="ConnectPlanButton" Classes="action" Content="保存账号" Click="ConnectPlan_Click" />
+                </StackPanel>
+                <TextBlock x:Name="PlanConnectionMessage" Classes="muted" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
           </StackPanel>

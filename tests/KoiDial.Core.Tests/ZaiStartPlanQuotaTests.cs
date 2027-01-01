@@ -168,4 +168,31 @@ public sealed class ZaiStartPlanQuotaTests
         Assert.False(ZaiStartPlanQuotaClient.TryParseLine(json, out _));
     }
 
+    [Fact]
+    public void Hide_expired_buckets_including_the_exact_expiry_boundary_but_keep_other_grants()
+    {
+        const long now = 2000000000;
+        var bucket = new ZaiStartPlanQuotaBucket("expired", "token", 100, 65, 35, now);
+        var all = new ZaiStartPlanQuotaSnapshot("Z.ai", null,
+            [bucket, bucket with { ModelName = "valid", ExpiresAtUnixSeconds = now + 1 }], now - 30);
+        Assert.Equal("valid", Assert.Single(all.ActiveAt(now)!.Buckets).ModelName);
+        Assert.Null(all.ActiveAt(now + 1));
+        var unknown = all with { Buckets = [bucket with { ExpiresAtUnixSeconds = null }] };
+        Assert.NotNull(unknown.ActiveAt(now)); Assert.Null(unknown.ActiveAt(now + 86400));
+    }
+
+    [Fact]
+    public void Empty_snapshot_clears_that_provider_without_masking_other_regions()
+    {
+        using var home = new LiveTestHome();
+        var line = Record();
+        var start = line.IndexOf("\"balances\":[", StringComparison.Ordinal) + "\"balances\":[".Length;
+        var end = line.IndexOf("}]", start, StringComparison.Ordinal) + 1;
+        File.WriteAllLines(LogFile(home,"2026-12-20"), [line, Record(providerId:"account:bigmodel-start-plan"),
+            line.Remove(start,end-start)]);
+        var all = new ZaiStartPlanQuotaClient(home.Root).ReadLatestPerProvider();
+        Assert.Equal(2,all.Count);
+        Assert.Empty(all.Single(x => x.ProviderLabel == "Z.ai").Buckets);
+        Assert.Single(all.Single(x => x.ProviderLabel == "BigModel").Buckets);
+    }
 }

@@ -23,6 +23,9 @@
   <ItemGroup>
     <Compile Include="../../src/KoiDial.Desktop/Platform/Windows/WindowResizeHitTest.cs" Link="WindowResizeHitTest.cs" />
     <Compile Include="../../src/KoiDial.Desktop/UpdateService.cs" Link="UpdateService.cs" />
+    <Compile Include="../../src/KoiDial.Desktop/QuotaRuntime.cs" Link="QuotaRuntime.cs" />
+    <Compile Include="../../src/KoiDial.Desktop/Platform/CodingPlanCredentials.cs" Link="CodingPlanCredentials.cs" />
+    <Compile Include="../../src/KoiDial.Desktop/CodingPlanQuotaService.cs" Link="CodingPlanQuotaService.cs" />
     <Compile Include="../../src/KoiDial.Desktop/UsageSyncViewState.cs" Link="UsageSyncViewState.cs" />
     <Compile Include="../../src/KoiDial.Desktop/WidgetSnapshotModels.cs" Link="WidgetSnapshotModels.cs" />
     <Compile Include="../../src/KoiDial.Desktop/Platform/MacOS/MacWidgetRegistration.cs" Link="MacWidgetRegistration.cs" />

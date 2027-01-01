@@ -19,7 +19,7 @@ public sealed class UsageBreakdownTests
         ];
 
         var providers = UsageBreakdowns.Build(rows, new DateOnly(2026, 12, 20), new DateOnly(2026, 12, 21),
-            null, UsageBreakdownDimension.Provider);
+            null, UsageBreakdownDimension.Source);
         Assert.Equal(2, providers.Count);
         var codex = providers.Single(item => item.Key == "codex");
         Assert.Equal("Codex", codex.Name);
@@ -70,7 +70,7 @@ public sealed class UsageBreakdownTests
         Assert.Equal(2, codex.Sum(item => item.Totals.Requests));
         Assert.Equal(15, codex.Sum(item => item.Totals.CostMicroUsd));
 
-        var reversed = UsageBreakdowns.Build(rows, to, from, null, UsageBreakdownDimension.Provider);
+        var reversed = UsageBreakdowns.Build(rows, to, from, null, UsageBreakdownDimension.Source);
         Assert.Empty(reversed);
     }
 

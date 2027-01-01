@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -60,25 +61,26 @@ internal static class UpdateService
         string manifestUrl,
         CancellationToken cancellationToken = default)
     {
-        if (!Uri.TryCreate(manifestUrl, UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+        if (!UpdateManifestParser.TryGetAllowedUri(manifestUrl, out var uri))
         {
-            throw new InvalidOperationException("更新清单地址需要是完整的 HTTP(S) 网址。");
+            throw new InvalidOperationException("更新地址仅允许 HTTPS 或本机回环 HTTP（开发测试）。");
         }
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+        using var response = await GetCheckedAsync(uri!, timeout.Token)
             .ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             throw new HttpRequestException($"更新清单请求失败（HTTP {(int)response.StatusCode}）。");
         }
 
-        var json = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+        var json = Encoding.UTF8.GetString(await ReadBoundedAsync(response.Content, UpdateManifestParser.MaxManifestBytes, timeout.Token).ConfigureAwait(false)).TrimStart('\uFEFF');
         var platform = UpdateManifestParser.CurrentPlatformKey();
         var manifest = UpdateManifestParser.Parse(json, platform)
             ?? throw new InvalidOperationException($"更新清单里没有当前平台（{platform}）的安装包。");
+        if (!IsAllowedRedirect(uri!, new Uri(manifest.Asset.Url)))
+            throw new InvalidDataException("更新清单提供了不安全的安装包地址。");
         var current = CurrentVersion;
         return new UpdateCheckResult(manifest, manifest.Version > current, current);
     }
@@ -89,26 +91,34 @@ internal static class UpdateService
         CancellationToken cancellationToken = default)
     {
         var asset = manifest.Asset;
-        var uri = new Uri(asset.Url);
+        if (!UpdateManifestParser.TryGetAllowedUri(asset.Url, out var uri) ||
+            asset.SizeBytes < 0 || asset.SizeBytes > UpdateManifestParser.MaxPackageBytes)
+            throw new InvalidDataException("更新包地址或大小不安全。");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(10));
+        cancellationToken = deadline.Token;
         var directory = Path.Combine(Path.GetTempPath(), "KoiDialUpdates");
         Directory.CreateDirectory(directory);
-        var extension = Path.GetExtension(uri.AbsolutePath).ToLowerInvariant();
+        var extension = Path.GetExtension(uri!.AbsolutePath).ToLowerInvariant();
         if (extension is not (".zip" or ".exe")) extension = ".bin";
-        var path = Path.Combine(directory, $"KoiDial-{manifest.VersionText}{extension}");
+        var path = Path.Combine(directory, $"KoiDial-{manifest.Version}-{Guid.NewGuid():N}{extension}");
 
         try
         {
-            using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            using var response = await GetCheckedAsync(uri!, cancellationToken)
                 .ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 throw new HttpRequestException($"更新包下载失败（HTTP {(int)response.StatusCode}）。");
             }
 
+            if (response.Content.Headers.ContentLength > UpdateManifestParser.MaxPackageBytes ||
+                (asset.SizeBytes > 0 && response.Content.Headers.ContentLength is { } length && length != asset.SizeBytes))
+                throw new InvalidDataException("更新包大小不符或超过 1 GiB。");
             var total = asset.SizeBytes > 0 ? asset.SizeBytes : response.Content.Headers.ContentLength ?? 0;
             progress?.Report(new UpdateDownloadProgress(0, total, total > 0 ? 0 : null));
             await using var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            await using var output = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None,
+            await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
                 bufferSize: 81920, useAsync: true);
 
             var buffer = new byte[81920];
@@ -117,6 +127,9 @@ internal static class UpdateService
             int read;
             while ((read = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
             {
+                if (received + read > UpdateManifestParser.MaxPackageBytes ||
+                    (asset.SizeBytes > 0 && received + read > asset.SizeBytes))
+                    throw new InvalidDataException("更新包大小超过允许限制。");
                 await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                 received += read;
                 if (clock.ElapsedMilliseconds < 120 && received < total) continue;
@@ -160,8 +173,10 @@ internal static class UpdateService
     {
         try
         {
+            VerifyPackage(packagePath, manifest.Asset);
             if (OperatingSystem.IsWindows())
             {
+                VerifyWindowsPublisher(packagePath);
                 StartWindowsInstaller(packagePath);
                 error = string.Empty;
                 return true;
@@ -218,13 +233,14 @@ internal static class UpdateService
         var script = Path.Combine(Path.GetTempPath(), "koidial-update-" + Guid.NewGuid().ToString("N") + ".sh");
         try
         {
+            ValidateArchive(packagePath);
             Directory.CreateDirectory(staging);
             RunCaptured("/usr/bin/ditto", new[] { "-x", "-k", packagePath, staging },
                 "解压 macOS 更新包失败");
             var newApp = Directory.EnumerateDirectories(staging, "*.app", SearchOption.TopDirectoryOnly)
                 .FirstOrDefault(candidate => File.Exists(Path.Combine(candidate, "Contents", "MacOS", "KoiDial")))
                 ?? throw new InvalidDataException("更新包里没有 KoiDial.app。");
-            ValidateMacBundle(newApp, manifest.VersionText);
+            ValidateMacBundle(newApp, manifest.VersionText, app);
 
             File.WriteAllText(script, BuildMacInstallScript(app, newApp, staging, Environment.ProcessId),
                 new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
@@ -266,80 +282,208 @@ internal static class UpdateService
         return null;
     }
 
-    private static void ValidateMacBundle(string app, string expectedVersion)
+    internal static void VerifyPackage(string path, UpdateAsset asset)
     {
-        var infoPath = Path.Combine(app, "Contents", "Info.plist");
-        var info = File.ReadAllText(infoPath);
-        if (!info.Contains("<string>app.buoy.desktop</string>", StringComparison.Ordinal))
-        {
-            throw new InvalidDataException("更新包不是 KoiDial 应用。");
-        }
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (stream.Length > UpdateManifestParser.MaxPackageBytes || stream.Length <= 0 ||
+            (asset.SizeBytes > 0 && stream.Length != asset.SizeBytes))
+            throw new InvalidDataException("安装前更新包大小校验失败。");
+        if (!string.Equals(Convert.ToHexString(SHA256.HashData(stream)), asset.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("安装前 SHA-256 校验失败。");
+    }
 
-        if (!info.Contains($"<string>{expectedVersion}</string>", StringComparison.Ordinal))
+    internal static void ValidateArchive(string path)
+    {
+        using var zip = ZipFile.OpenRead(path);
+        long total = 0;
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (zip.Entries.Count > 20000) throw new InvalidDataException("更新压缩包文件过多。");
+        foreach (var entry in zip.Entries)
         {
-            throw new InvalidDataException("更新包的版本号与清单不一致。");
+            var name = entry.FullName.TrimEnd('/');
+            if (name.Length == 0 || name.StartsWith('/') || name.Contains('\\') ||
+                name.Split('/').Any(x => x is "" or "." or ".." || x.Contains(':')) ||
+                !names.Add(name.Normalize()))
+                throw new InvalidDataException("更新包含不安全或重复路径。");
+            if (entry.Length > 4L * 1024 * 1024 * 1024 - total)
+                throw new InvalidDataException("更新包解压大小超过 4 GiB。");
+            total += entry.Length;
+            var type = (entry.ExternalAttributes >> 16) & 0xF000;
+            if (type == 0xA000)
+            {
+                if (!name.EndsWith(".app/Contents/MacOS/Buoy", StringComparison.Ordinal) || entry.Length > 64)
+                    throw new InvalidDataException("更新包含不安全的符号链接。");
+                using var reader = new StreamReader(entry.Open());
+                if (reader.ReadToEnd() != "KoiDial") throw new InvalidDataException("更新包含不安全的符号链接。");
+            }
+            else if (type is not (0 or 0x4000 or 0x8000))
+                throw new InvalidDataException("更新包含不支持的文件类型。");
+        }
+        if (names.Any(name => name.Contains(".app/Contents/MacOS/Buoy/", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("更新包含符号链接下的子路径。");
+    }
+
+    private static void ValidateMacBundle(string app, string expectedVersion, string installedApp)
+    {
+        var info = Path.Combine(app, "Contents", "Info.plist");
+        string ReadKey(string key) => RunCaptured("/usr/libexec/PlistBuddy", ["-c", $"Print :{key}", info], "读取更新包信息失败").Trim();
+        if (ReadKey("CFBundleIdentifier") != "app.buoy.desktop" ||
+            ReadKey("CFBundleExecutable") != "KoiDial" ||
+            ReadKey("CFBundleShortVersionString") != expectedVersion)
+            throw new InvalidDataException("更新包身份、可执行文件或版本号不符。");
+        RunCaptured("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], "macOS 更新包签名校验失败");
+        string? Team(string path)
+        {
+            var metadata = RunCaptured("/usr/bin/codesign", ["-dv", "--verbose=4", path], "读取 macOS 签名失败", stderrOutput: true);
+            var team = metadata.Split('\n').FirstOrDefault(line => line.StartsWith("TeamIdentifier=", StringComparison.Ordinal))?.Split('=', 2)[1].Trim();
+            return team is null or "not set" ? null : team;
+        }
+        var trustedTeam = Team(installedApp);
+        if (trustedTeam is not null)
+        {
+            if (Team(app) != trustedTeam || trustedTeam.Any(c => !char.IsAsciiLetterOrDigit(c)))
+                throw new InvalidDataException("更新包签名团队与当前安装不一致。");
+            RunCaptured("/usr/bin/codesign",
+                ["--verify", "--strict", "-R=anchor apple generic and certificate leaf[subject.OU] = \"" + trustedTeam + "\"", app],
+                "更新包未通过 Apple 签名身份检查");
         }
     }
 
-    private static string BuildMacInstallScript(
-        string appPath,
-        string newAppPath,
-        string stagingPath,
-        int processId)
+    private static void VerifyWindowsPublisher(string path)
     {
-        var backup = appPath + ".update-backup";
-        var appexPath = Path.Combine(appPath, "Contents", "PlugIns", "KoiDialWidget.appex");
-        var lines = new[]
+        var shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        (string Status, string Thumbprint) Signature(string file)
         {
-            "#!/bin/sh",
-            "set -u",
-            $"while kill -0 {processId} 2>/dev/null; do sleep 0.2; done",
-            $"/bin/rm -rf {ShellQuote(backup)}",
-            $"if /bin/mv {ShellQuote(appPath)} {ShellQuote(backup)}; then",
-            $"  if /bin/mv {ShellQuote(newAppPath)} {ShellQuote(appPath)}; then",
-            $"    /bin/rm -rf {ShellQuote(backup)}",
-            $"    /bin/rm -rf {ShellQuote(stagingPath)}",
-            // 旧小组件进程还映射着被换掉的扩展，结束它；重新登记当前包，chronod 才会用新扩展。
-            $"    /usr/bin/pkill -f {ShellQuote("KoiDialWidget.appex/Contents/MacOS/KoiDialWidget")} >/dev/null 2>&1 || true",
-            $"    {ShellQuote(LsRegister)} -f {ShellQuote(appPath)} >/dev/null 2>&1 || true",
-            $"    [ -d {ShellQuote(appexPath)} ] && /usr/bin/pluginkit -a {ShellQuote(appexPath)} >/dev/null 2>&1 || true",
-            $"    /usr/bin/open {ShellQuote(appPath)}",
-            "    exit 0",
+            var start = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true };
+            start.Environment["KOIDIAL_VERIFY_FILE"] = file;
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
+                "$s=Get-AuthenticodeSignature -LiteralPath $env:KOIDIAL_VERIFY_FILE; [Console]::WriteLine([string]$s.Status); [Console]::WriteLine([string]$s.SignerCertificate.Thumbprint)" })
+                start.ArgumentList.Add(arg);
+            using var proc = Process.Start(start) ?? throw new InvalidOperationException("无法检查 Windows 更新签名。");
+            var result = proc.StandardOutput.ReadToEndAsync();
+            var error = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(30000)) { proc.Kill(); throw new InvalidOperationException("Windows 签名校验超时。"); }
+            if (proc.ExitCode != 0) throw new InvalidDataException("Windows 签名校验失败。");
+            _ = error.GetAwaiter().GetResult();
+            var parts = result.GetAwaiter().GetResult().Split('\n').Select(x => x.Trim()).ToArray();
+            return (parts[0], parts.Length > 1 ? parts[1] : "");
+        }
+        var incoming = Signature(path);
+        var current = Signature(Environment.ProcessPath ?? throw new InvalidOperationException("无法确定当前程序路径。"));
+        if (incoming.Status is not ("Valid" or "NotSigned") ||
+            current.Status is not ("Valid" or "NotSigned") ||
+            (current.Status == "Valid" && (incoming.Status != "Valid" || incoming.Thumbprint != current.Thumbprint)))
+            throw new InvalidDataException("Windows 更新签名无效或与当前签名身份不一致。");
+    }
+
+    internal static string BuildMacInstallScript(string appPath, string newAppPath, string stagingPath, int processId)
+    {
+        var exe = Path.Combine(appPath, "Contents", "MacOS", "KoiDial");
+        return string.Join('\n', new[]
+        {
+            "#!/bin/sh", "set -u", $"app={ShellQuote(appPath)}",
+            $"new={ShellQuote(newAppPath)}", $"stage={ShellQuote(stagingPath)}",
+            $"exe={ShellQuote(exe)}", "backup=\"$stage/previous.app\"",
+            "refresh_registration() {",
+            "  /usr/bin/pkill -f 'KoiDialWidget.appex/Contents/MacOS/KoiDialWidget' >/dev/null 2>&1 || true",
+            $"  {ShellQuote(LsRegister)} -f \"$app\" >/dev/null 2>&1 || true",
+            "  /usr/bin/pluginkit -a \"$app/Contents/PlugIns/KoiDialWidget.appex\" >/dev/null 2>&1 || true",
+            "}",
+            "new_pid() { /bin/ps -axo pid=,comm= | while read -r pid path; do [ \"$path\" = \"$exe\" ] && { echo \"$pid\"; break; }; done; }",
+            "i=0",
+            $"while kill -0 {processId} 2>/dev/null; do i=$((i+1)); [ \"$i\" -lt 150 ] || exit 1; sleep 0.2; done",
+            "/bin/mv \"$app\" \"$backup\" || exit 1",
+            "if /bin/mv \"$new\" \"$app\"; then",
+            "  refresh_registration",
+            "  if /usr/bin/open \"$app\"; then",
+            "    i=0; pid=''",
+            "    while [ \"$i\" -lt 40 ]; do pid=$(new_pid); [ -n \"$pid\" ] && break; i=$((i+1)); sleep 0.5; done",
+            "    if [ -n \"$pid\" ]; then",
+            "      i=0; while [ \"$i\" -lt 10 ] && kill -0 \"$pid\" 2>/dev/null && [ \"$(new_pid)\" = \"$pid\" ]; do i=$((i+1)); sleep 1; done",
+            "      if [ \"$i\" -eq 10 ]; then /bin/rm -rf \"$stage\"; exit 0; fi",
+            "    fi",
             "  fi",
-            $"  /bin/mv {ShellQuote(backup)} {ShellQuote(appPath)}",
+            "  pid=$(new_pid); [ -z \"$pid\" ] || { kill \"$pid\" 2>/dev/null || true; sleep 2; }",
+            "  [ -z \"$(new_pid)\" ] || exit 1",
+            "  /bin/mv \"$app\" \"$stage/failed.app\" || exit 1",
             "fi",
-            $"/usr/bin/open {ShellQuote(appPath)}",
+            "/bin/mv \"$backup\" \"$app\" || exit 1",
+            "refresh_registration",
+            "/usr/bin/open \"$app\"",
             "exit 1"
-        };
-        return string.Join('\n', lines) + "\n";
+        }) + "\n";
     }
 
     private static string ShellQuote(string value) =>
         "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
-    private static void RunCaptured(string fileName, IReadOnlyList<string> arguments, string errorPrefix)
+    private static string RunCaptured(string fileName, IReadOnlyList<string> arguments, string errorPrefix, bool stderrOutput = false)
     {
         var start = new ProcessStartInfo(fileName)
         {
             UseShellExecute = false,
             RedirectStandardError = true,
+            RedirectStandardOutput = true,
             CreateNoWindow = true
         };
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         using var process = Process.Start(start)
             ?? throw new InvalidOperationException($"{errorPrefix}。");
         var errorTask = process.StandardError.ReadToEndAsync();
-        process.WaitForExit();
+        var outputTask = process.StandardOutput.ReadToEndAsync();
+        if (!process.WaitForExit((int)TimeSpan.FromMinutes(5).TotalMilliseconds))
+        { process.Kill(); throw new InvalidOperationException(errorPrefix + "：超时。"); }
         var error = errorTask.GetAwaiter().GetResult().Trim();
         if (process.ExitCode != 0)
         {
             throw new InvalidDataException(errorPrefix + (error.Length > 0 ? "：" + error : "。"));
         }
+        return stderrOutput ? error : outputTask.GetAwaiter().GetResult();
+    }
+
+    internal static async Task<byte[]> ReadBoundedAsync(HttpContent content, int limit, CancellationToken ct)
+    {
+        if (content.Headers.ContentLength > limit) throw new InvalidDataException("更新清单过大。");
+        using var outStream = new MemoryStream();
+        await using var input = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var buffer = new byte[8192];
+        int count;
+        while ((count = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        {
+            if (outStream.Length + count > limit) throw new InvalidDataException("更新清单过大。");
+            outStream.Write(buffer, 0, count);
+        }
+        return outStream.ToArray();
+    }
+
+    internal static bool IsAllowedRedirect(Uri original, Uri next) =>
+        UpdateManifestParser.IsAllowedUrl(next) &&
+        (next.Scheme == Uri.UriSchemeHttps || (original.IsLoopback && original.Scheme == Uri.UriSchemeHttp && next.Host == original.Host));
+
+    private static async Task<HttpResponseMessage> GetCheckedAsync(Uri original, CancellationToken ct)
+    {
+        var next = original;
+        for (var i = 0; i < 8; i++)
+        {
+            if (!IsAllowedRedirect(original, next)) throw new InvalidDataException("更新请求重定向到不安全地址。");
+            var res = await Http.GetAsync(next, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if ((int)res.StatusCode is not (301 or 302 or 303 or 307 or 308)) return res;
+            using (res)
+            {
+                if (res.Headers.Location is not { } location) throw new InvalidDataException("更新重定向缺少地址。");
+                var target = new Uri(next, location);
+                if (next.Scheme == Uri.UriSchemeHttps && target.Scheme != Uri.UriSchemeHttps)
+                    throw new InvalidDataException("禁止 HTTPS 降级重定向。");
+                next = target;
+            }
+        }
+        throw new InvalidDataException("更新重定向次数过多。");
     }
 
     private static HttpClient CreateHttpClient(string proxyAddress)
     {
-        var client = OutboundNetwork.CreateClient(proxyAddress, Timeout.InfiniteTimeSpan);
+        var client = OutboundNetwork.CreateClient(proxyAddress, Timeout.InfiniteTimeSpan, allowAutoRedirect: false);
         client.DefaultRequestHeaders.UserAgent.ParseAdd("KoiDial");
         return client;
     }

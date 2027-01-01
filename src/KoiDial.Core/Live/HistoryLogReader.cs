@@ -4,6 +4,10 @@ using KoiDial.Usage;
 
 namespace KoiDial.Live;
 
+/// <summary>最近一次完整历史扫描的来源级状态，仅包含本机诊断，不含日志正文或路径。</summary>
+public sealed record HistorySourceDiagnostic(string SourceId, long CheckedAtMs, bool RootExists, int FileCount,
+    int UnreadableFiles, long MalformedLines, bool DatabaseUnavailable, bool HadHistory, long? LatestFileAtMs);
+
 public sealed record LogReadMetrics(long ContentBytes, long VerificationBytes, int RebuiltFiles,
     int ResumedFiles, int DirectoryScans);
 
@@ -34,13 +38,15 @@ public sealed class HistoryLogReader : IDisposable
     private sealed record LiveCache(string[] Sources, long Cutoff, long Expires, LiveReadResult Result,
         string? OpenCodeSignature = null, string? ZCodeSignature = null);
     private sealed record Batch(HistoryFileCursor[] Files, LogCheckpoint[] States, int Candidates,
-        LiveAgent[]? ExtraAgents = null, bool OpenCodeUnavailable = false)
+        LiveAgent[]? ExtraAgents = null, bool OpenCodeUnavailable = false, bool ZCodeUnavailable = false, int UnreadableLogs = 0, IReadOnlyDictionary<string, int>? UnreadableBySource = null)
     {
         public long Malformed => States.Sum(s => s.MalformedFrames + s.MalformedLines);
     }
 
     public LogReadMetrics LastRead { get; private set; } = new(0, 0, 0, 0, 0);
     public event Action? LogsChanged;
+    private IReadOnlyList<HistorySourceDiagnostic> _sourceDiagnostics = [];
+    public IReadOnlyList<HistorySourceDiagnostic> SourceDiagnostics => Volatile.Read(ref _sourceDiagnostics);
 
     public HistoryLogReader(string? codexHome = null, string? dshHome = null, bool watch = false,
         string? userHome = null)
@@ -189,19 +195,21 @@ public sealed class HistoryLogReader : IDisposable
         var known = Index.Checkpoints();
         var reader = new LogFileReader();
         var states = new List<LogCheckpoint>();
+        var unreadable = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var item in candidates)
         {
             ct.ThrowIfCancellationRequested();
             var file = item.Cursor;
             known.TryGetValue(file.Path, out var state);
             // 旧断点只有子会话标记。只补读进入实时范围或仍在追加的子会话，避免升级时重扫历史。
-            if (rebuild || (state is { ParentLinkChecked: false, Agent.IsSubagent: true }
+            if (rebuild || state is { ParserRevision: < SessionIndex.ParserRevision } || (state is { ParentLinkChecked: false, Agent.IsSubagent: true }
                 && file.SourceId is LiveSources.Codex or LiveSources.Dsh
                 && (sinceTicks != 0 || state.File != file)))
                 state = null;
             if (state?.File != file || state.CreatedTicks != item.CreatedTicks)
                 state = Index.IndexFile(file, item.CreatedTicks, state, reader, ct);
             if (state != null) states.Add(state);
+            else unreadable[file.SourceId] = unreadable.GetValueOrDefault(file.SourceId) + 1;
         }
 
         LastRead = new LogReadMetrics(reader.BytesRead, reader.VerificationBytes, reader.Rebuilt, reader.Resumed,
@@ -210,6 +218,7 @@ public sealed class HistoryLogReader : IDisposable
         LiveAgent[] extraAgents = [];
         var candidateCount = candidates.Length;
         var openCodeUnavailable = false;
+        var zcodeUnavailable = false;
         if (sources.Contains(LiveSources.OpenCode))
         {
             openCodeUnavailable = !SyncOpenCode(rebuild, ct);
@@ -220,13 +229,13 @@ public sealed class HistoryLogReader : IDisposable
 
         if (sources.Contains(LiveSources.ZCode))
         {
-            SyncZCode(rebuild, ct);
+            zcodeUnavailable = !SyncZCode(rebuild, ct);
             files.AddRange(_zcodeFiles);
             candidateCount += _zcodeFiles.Length;
             extraAgents = [.. extraAgents, .. _zcodeAgents];
         }
 
-        return new Batch(files.ToArray(), states.ToArray(), candidateCount, extraAgents, openCodeUnavailable);
+        return new Batch(files.ToArray(), states.ToArray(), candidateCount, extraAgents, openCodeUnavailable, zcodeUnavailable, candidates.Length - states.Count, unreadable);
     }
 
     /// <summary>
@@ -293,12 +302,12 @@ public sealed class HistoryLogReader : IDisposable
     /// 快照会把从早到晚的全部行写回索引，历史不依赖上次读取位置。数据库消失后保留已生成
     /// 的日报，恢复后再按新快照替换。
     /// </summary>
-    private void SyncZCode(bool rebuild, CancellationToken ct)
+    private bool SyncZCode(bool rebuild, CancellationToken ct)
     {
         var current = ZCodeStamp(_zcodeDbPath);
         if (!rebuild && current is not null && current.Value.Signature == _zcodeSignature)
         {
-            return;
+            return true;
         }
 
         if (current is null)
@@ -306,34 +315,26 @@ public sealed class HistoryLogReader : IDisposable
             _zcodeSignature = null;
             _zcodeFiles = [];
             _zcodeAgents = [];
-            return;
+            return false;
         }
 
         var read = ZCodeReader.Read(_zcodeDbPath, ct);
-        if (!read.Readable) return;
-        _zcodeSignature = current.Value.Signature;
-        if (!read.Supported)
+        if (!read.Readable || !read.Supported)
         {
             _zcodeFiles = [];
             _zcodeAgents = [];
-            return;
+            _zcodeSignature = null;
+            return false;
         }
 
+        _zcodeSignature = current.Value.Signature;
         var stamp = current.Value;
         var cursor = new HistoryFileCursor(_zcodeDbPath, LiveSources.ZCode, stamp.Length, stamp.MtimeTicks);
-        Index.RemoveFile(_zcodeDbPath);
-        using (var writer = Index.CreateWriter(cursor, false))
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var response in read.Responses)
-            {
-                if (seen.Add(response.Key)) writer.AddResponse(response, stamp.Length);
-            }
-        }
-
+        Index.ReplaceSourceEvents(_zcodeDbPath, read.Responses.DistinctBy(response => response.Key).ToArray(), _zcodeDbPath);
         Index.SaveCheckpoint(cursor, new LogCheckpoint(cursor, 0, "", 0, 0, 0, null, null, 0, 0));
         _zcodeFiles = [cursor];
         _zcodeAgents = read.Agents.ToArray();
+        return true;
     }
 
     private static (string Signature, long Length, long MtimeTicks)? ZCodeStamp(string path)
@@ -436,6 +437,9 @@ public sealed class HistoryLogReader : IDisposable
     /// <summary>
     /// 读取本机索引里仍保留的全部逐条响应，用于计算历史峰值。不触发磁盘扫描，使用最近一次刷新后的索引。
     /// </summary>
+    public Task<IReadOnlyList<HistoryPeakSpeedSample>> ReadDailyPeakSamplesAsync(CancellationToken ct = default) =>
+        Run<IReadOnlyList<HistoryPeakSpeedSample>>(() => Index.ReadDailyPeakSamples(), ct);
+
     public Task<IReadOnlyList<LiveResponse>> ReadHistoricalResponsesAsync(CancellationToken ct = default) =>
         Run<IReadOnlyList<LiveResponse>>(() => Index.ReadHistoricalResponses(), ct);
 
@@ -514,11 +518,11 @@ public sealed class HistoryLogReader : IDisposable
         if (batch.Candidates == batch.Files.Length)
         {
             // 损坏或占用中的库只在实时页短暂退避，手动刷新历史仍会立即重试。
-            if (batch.OpenCodeUnavailable) expires = Math.Min(expires, nowMs + 5_000);
+            if (batch.OpenCodeUnavailable || batch.ZCodeUnavailable) expires = Math.Min(expires, nowMs + 5_000);
             // OpenCode / ZCode 没有目录监听：把 DB / WAL 的签名也放进缓存条件，变了就重读。
             _live = new LiveCache(sources, cutoff, expires, result,
                 batch.OpenCodeUnavailable ? openCodeSignature : sources.Contains(LiveSources.OpenCode) ? _openCodeSignature : null,
-                sources.Contains(LiveSources.ZCode) ? _zcodeSignature : null);
+                batch.ZCodeUnavailable ? zCodeSignature : sources.Contains(LiveSources.ZCode) ? _zcodeSignature : null);
         }
         return result;
     }
@@ -539,6 +543,7 @@ public sealed class HistoryLogReader : IDisposable
         var sources = SelectSources(enabledSources);
         _live = null;
         DailyUsageRefreshResult result = null!;
+        HistorySourceDiagnostic[] diagnostics = [];
         Index.Write(() =>
         {
             if (clear) Index.ClearHistory();
@@ -549,10 +554,37 @@ public sealed class HistoryLogReader : IDisposable
             var batch = Sync(sources, true, ct, rebuild: force);
             result = Index.Summarize(batch.Files, batch.Candidates, batch.Malformed, prices, retention, now,
                 force || pruning || LastRead.RebuiltFiles > 0 || LastRead.ResumedFiles > 0, ct);
+            var warnings = new List<string>();
             if (batch.OpenCodeUnavailable && (File.Exists(_openCodeDbPath)
                 || result.Rows.Any(row => row.SourceId == LiveSources.OpenCode)))
-                result = result with { SourceWarning = "OpenCode 数据库暂不可用，保留已有历史，稍后重试。" };
+                warnings.Add("OpenCode 数据库暂不可用");
+            if (batch.ZCodeUnavailable && (File.Exists(_zcodeDbPath)
+                || result.Rows.Any(row => row.SourceId == LiveSources.ZCode)))
+                warnings.Add("ZCode 数据库暂不可用或格式不兼容");
+            if (batch.UnreadableLogs > 0) warnings.Add($"{batch.UnreadableLogs} 个日志暂不可读");
+            if (batch.Malformed > 0) warnings.Add($"{batch.Malformed} 个日志行或压缩帧无法解析");
+            var filesBySource = batch.Files.ToLookup(f => f.SourceId);
+            var statesBySource = batch.States.ToLookup(f => f.File.SourceId);
+            var historySources = result.Rows.Select(r => r.SourceId).ToHashSet(StringComparer.Ordinal);
+            diagnostics = sources.Select(id =>
+            {
+                var files = filesBySource[id];
+                var ticks = files.Select(f => f.MtimeTicks).DefaultIfEmpty().Max();
+                long? latest = ticks > 0 && ticks <= DateTime.MaxValue.Ticks
+                    ? new DateTimeOffset(ticks, TimeSpan.Zero).ToUnixTimeMilliseconds() : null;
+                var exists = SourceRootExists(id);
+                return new HistorySourceDiagnostic(id, now, exists, files.Count(),
+                    batch.UnreadableBySource?.GetValueOrDefault(id) ?? 0,
+                    statesBySource[id].Sum(f => f.MalformedFrames + f.MalformedLines),
+                    id == LiveSources.OpenCode && batch.OpenCodeUnavailable ||
+                    id == LiveSources.ZCode && batch.ZCodeUnavailable,
+                    historySources.Contains(id), latest);
+            }).ToArray();
+            if (warnings.Count > 0)
+                result = result with { SourceWarning = string.Join("；", warnings) + "，保留已有历史，稍后重试。" };
+
         }, ct);
+        Volatile.Write(ref _sourceDiagnostics, diagnostics);
         return result;
     }, ct);
 

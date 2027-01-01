@@ -21,7 +21,13 @@ public sealed record UsageSyncSnapshot(
     [property: JsonPropertyName("quota")] UsageSyncQuota? Quota = null,
     [property: JsonPropertyName("peaks")]
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<HistoryPeakSpeedSample>? Peaks = null);
+    IReadOnlyList<HistoryPeakSpeedSample>? Peaks = null)
+{
+    [JsonPropertyName("quota_separate"), JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
+    public bool QuotaSeparate { get; init; }
+    [JsonIgnore] public long? HeartbeatAtMs { get; init; }
+    [JsonIgnore] public long? QuotaUpdatedAtMs { get; init; }
+}
 
 /// <summary>
 /// 逐条 Codex 响应的最小花费信息，用来在账户级 5h / 7d 窗口里合并各设备用量。
@@ -35,7 +41,12 @@ public sealed record UsageSyncQuotaSpend(
     [property: JsonPropertyName("cached_input_tokens")] long CachedInputTokens,
     [property: JsonPropertyName("cache_write_input_tokens")] long CacheWriteInputTokens,
     [property: JsonPropertyName("output_tokens")] long OutputTokens,
-    [property: JsonPropertyName("reasoning_tokens")] long ReasoningTokens);
+    [property: JsonPropertyName("reasoning_tokens")] long ReasoningTokens)
+{
+    [JsonPropertyName("provider"), JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] public string? ProviderId { get; init; }
+    [JsonPropertyName("fast_mode"), JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] public bool? FastMode { get; init; }
+    [JsonPropertyName("cache_write_1h_input_tokens"), JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)] public long CacheWrite1hInputTokens { get; init; }
+}
 
 /// <summary>账号级的官方额度观测，跨设备合并时按时间排序并去重。</summary>
 public sealed record UsageSyncQuotaObservation(
@@ -53,7 +64,11 @@ public sealed record UsageSyncQuotaObservation(
 public sealed record UsageSyncQuota(
     [property: JsonPropertyName("account_key")] string AccountKey,
     [property: JsonPropertyName("spend")] IReadOnlyList<UsageSyncQuotaSpend> Spend,
-    [property: JsonPropertyName("observations")] IReadOnlyList<UsageSyncQuotaObservation> Observations);
+    [property: JsonPropertyName("observations")] IReadOnlyList<UsageSyncQuotaObservation> Observations)
+{
+    [JsonPropertyName("attribution_version"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int AttributionVersion { get; init; }
+}
 
 /// <summary>本机历史与同步配额数据之间的转换、归一化和账号隔离辅助。</summary>
 public static class UsageSyncQuotaData
@@ -105,7 +120,11 @@ public static class UsageSyncQuotaData
                 ClampTokens(response.CachedInputTokens),
                 ClampTokens(response.CacheWriteInputTokens),
                 ClampTokens(response.OutputTokens),
-                ClampTokens(response.ReasoningTokens)));
+                ClampTokens(response.ReasoningTokens))
+            {
+                ProviderId = response.ProviderId?.Trim(), FastMode = response.FastMode,
+                CacheWrite1hInputTokens = Math.Min(ClampTokens(response.CacheWrite1hInputTokens), ClampTokens(response.CacheWriteInputTokens))
+            });
         }
 
         var quotaObservations = new List<UsageSyncQuotaObservation>();
@@ -145,7 +164,9 @@ public static class UsageSyncQuotaData
             if (item is null || item.EndMs <= 0) continue;
             var model = string.IsNullOrWhiteSpace(item.Model) ? null : item.Model.Trim();
             if (model == item.Model && Valid(item.InputTokens) && Valid(item.CachedInputTokens)
-                && Valid(item.CacheWriteInputTokens) && Valid(item.OutputTokens) && Valid(item.ReasoningTokens))
+                && Valid(item.CacheWriteInputTokens) && Valid(item.OutputTokens) && Valid(item.ReasoningTokens)
+                && Valid(item.CacheWrite1hInputTokens) && item.CacheWrite1hInputTokens <= item.CacheWriteInputTokens
+                && item.ProviderId?.Trim() == item.ProviderId)
             {
                 spend.Add(item);
                 continue;
@@ -153,7 +174,11 @@ public static class UsageSyncQuotaData
 
             spend.Add(new UsageSyncQuotaSpend(
                 item.EndMs, model, ClampTokens(item.InputTokens), ClampTokens(item.CachedInputTokens),
-                ClampTokens(item.CacheWriteInputTokens), ClampTokens(item.OutputTokens), ClampTokens(item.ReasoningTokens)));
+                ClampTokens(item.CacheWriteInputTokens), ClampTokens(item.OutputTokens), ClampTokens(item.ReasoningTokens))
+            {
+                ProviderId = item.ProviderId?.Trim(), FastMode = item.FastMode,
+                CacheWrite1hInputTokens = Math.Min(ClampTokens(item.CacheWrite1hInputTokens),ClampTokens(item.CacheWriteInputTokens))
+            });
         }
 
         var observations = new List<UsageSyncQuotaObservation>(quota.Observations?.Count ?? 0);
@@ -172,7 +197,7 @@ public static class UsageSyncQuotaData
                 ? item : item with { SourceId = LiveSources.Codex, Plan = plan });
         }
 
-        return OrderedQuota(key, spend, observations);
+        return OrderedQuota(key, spend, observations) with { AttributionVersion = quota.AttributionVersion };
 
         static bool Valid(long tokens) => tokens is >= 0 and <= MaxTokenCount;
     }
@@ -189,7 +214,10 @@ public static class UsageSyncQuotaData
             if (order == 0) order = a.CachedInputTokens.CompareTo(b.CachedInputTokens);
             if (order == 0) order = a.CacheWriteInputTokens.CompareTo(b.CacheWriteInputTokens);
             if (order == 0) order = a.OutputTokens.CompareTo(b.OutputTokens);
-            return order != 0 ? order : a.ReasoningTokens.CompareTo(b.ReasoningTokens);
+            if (order == 0) order = a.ReasoningTokens.CompareTo(b.ReasoningTokens);
+            if (order == 0) order = string.CompareOrdinal(a.ProviderId,b.ProviderId);
+            if (order == 0) order = Nullable.Compare(a.FastMode,b.FastMode);
+            return order != 0 ? order : a.CacheWrite1hInputTokens.CompareTo(b.CacheWrite1hInputTokens);
         });
         SortIfNeeded(observations, static (a, b) =>
         {
@@ -230,7 +258,7 @@ public static class UsageSyncQuotaData
             OutputTokens: item.OutputTokens,
             ReasoningTokens: item.ReasoningTokens,
             FirstContentMs: null,
-            Final: true)).ToArray();
+            Final: true) { ProviderId = item.ProviderId, FastMode = item.FastMode, CacheWrite1hInputTokens = item.CacheWrite1hInputTokens }).ToArray();
     }
 
     public static IReadOnlyList<LiveQuotaObservation> ExpandObservations(UsageSyncQuota? quota)
@@ -426,6 +454,12 @@ public sealed class UsageSyncFolder
     private sealed record CachedFile(FileStamp Stamp, byte[] Header, long CheckedAt, UsageSyncSnapshot Snapshot);
     private Dictionary<string, CachedFile> _files = new(StringComparer.Ordinal);
     private readonly TimeProvider _clock;
+    private readonly Dictionary<string, CachedFile> _quotaFiles = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, UsageSyncSnapshot> _attached = new(StringComparer.Ordinal);
+    private (long Revision, UsageSyncQuota Quota)? _oversizedQuota;
+    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromMinutes(15);
+    private sealed record Heartbeat([property: JsonPropertyName("device_id")] string DeviceId,
+        [property: JsonPropertyName("seen_at_ms")] long SeenAtMs);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -452,7 +486,7 @@ public sealed class UsageSyncFolder
     /// <summary>用户主动核对目录时强制重新解析，内容相同仍然不改写快照。</summary>
     public void InvalidateCache()
     {
-        lock (_gate) _files.Clear();
+        lock (_gate) { _files.Clear(); _quotaFiles.Clear(); _attached.Clear(); _oversizedQuota = null; }
     }
 
     /// <summary>一写一读：先把本机快照写到自己的文件，再读回所有设备。</summary>
@@ -482,15 +516,19 @@ public sealed class UsageSyncFolder
             if (!Directory.Exists(RootPath))
             {
                 _files.Clear();
+                _quotaFiles.Clear();
+                _attached.Clear();
+                _oversizedQuota = null;
                 throw new DirectoryNotFoundException($"同步文件夹不存在：{RootPath}");
             }
 
-            if (forceWrite) _files.Clear();
+            if (forceWrite) { _files.Clear(); _quotaFiles.Clear(); _attached.Clear(); _oversizedQuota = null; }
             Directory.CreateDirectory(DevicesPath);
             var path = Path.Combine(DevicesPath, $"device-{normalizedId}.json");
             var before = ReadLocked(path, out var localFile);
             var own = before.Devices.FirstOrDefault(snapshot => snapshot.DeviceId == normalizedId);
             var previousRevision = own?.Revision ?? 0;
+            var heartbeatChanged = TryHeartbeat(normalizedId, nowMs);
             var needsRecovery = localFile is null && File.Exists(path);
             if (needsRecovery)
             {
@@ -513,11 +551,14 @@ public sealed class UsageSyncFolder
                        && own.DeviceName == normalizedName
                        && own.TimezoneOffsetMinutes == offset
                        && RowsEqual(own.Rows, normalizedRows)
-                       && QuotasEqual(own.Quota, normalizedQuota)
+                       && (QuotasEqual(own.Quota, normalizedQuota) ||
+                           own.Quota is null && _oversizedQuota is { } tooLarge && tooLarge.Revision == own.Revision &&
+                           QuotasEqual(tooLarge.Quota, normalizedQuota))
+                       && own.QuotaSeparate == (normalizedQuota is not null)
                        && PeaksEqual(own.Peaks, normalizedPeaks);
             if (same && !forceWrite)
             {
-                return new UsageSyncFolderWriteResult(own!, false, before);
+                return new UsageSyncFolderWriteResult(heartbeatChanged ? own! with { HeartbeatAtMs = ReadHeartbeat(normalizedId) } : own!, false, heartbeatChanged ? ReadLocked() : before);
             }
 
             if (previousRevision == long.MaxValue)
@@ -532,18 +573,37 @@ public sealed class UsageSyncFolder
                 normalizedRows,
                 normalizedQuota,
                 normalizedPeaks);
-            if (!TryWriteSnapshot(local, path))
+            // Daily rows always have their own size budget. The revision binds quota to the exact
+            // publication; a separately synced older quota must never be attached to new usage.
+            var daily = local with { Quota = null, QuotaSeparate = normalizedQuota is not null };
+            if (!Fits(daily))
             {
-                var advice = normalizedQuota is null
-                    ? "缩短保留期限能减小快照，但会清除较早的本机历史。"
-                    : "可在「通用 → 网络」关闭「读取 ChatGPT 配额」后重试。";
                 return new UsageSyncFolderWriteResult(
                     own?.Revision == previousRevision ? own : local with { Revision = previousRevision }, false, before)
                 {
-                    PublishError = $"本机快照超过 16 MiB，未写入同步文件夹。{advice}"
+                    PublishError = "本机用量快照超过 16 MiB，已保留原文件。缩短保留期限会清除较早本机历史。"
                 };
             }
-            return new UsageSyncFolderWriteResult(local, true, ReadLocked());
+
+            var quotaPath = QuotaPath(normalizedId);
+            // Publish sidecar first; mismatch is explicitly unavailable until both files arrive.
+            // When a quota cannot fit, publish the daily rows and suppress the mismatching sidecar.
+            _oversizedQuota = null;
+            if (normalizedQuota is not null)
+            {
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(quotaPath)!);
+                    var sidecar = local with { Rows = [], Peaks = null };
+                    if (!TryWriteSnapshot(sidecar, quotaPath, cache: _quotaFiles)) _oversizedQuota = (local.Revision, normalizedQuota);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { }
+            }
+            if (!TryWriteSnapshot(daily, path)) throw new IOException("用量快照写入失败");
+            if (normalizedQuota is null) TryDeleteSidecar(quotaPath);
+            var read = ReadLocked();
+            return new UsageSyncFolderWriteResult(read.Devices.FirstOrDefault(s => s.DeviceId == normalizedId) ?? daily,
+                true, read);
         }
     }
 
@@ -585,6 +645,9 @@ public sealed class UsageSyncFolder
                 }
             }
 
+            // Auxiliary files are exact per-device names; do not enumerate user files.
+            TryDeleteSidecar(QuotaPath(normalizedId));
+            TryDeleteSidecar(HeartbeatPath(normalizedId));
             return deleted;
         }
     }
@@ -662,8 +725,91 @@ public sealed class UsageSyncFolder
                 .First())
             .OrderBy(snapshot => snapshot.DeviceName, StringComparer.OrdinalIgnoreCase)
             .ThenBy(snapshot => snapshot.DeviceId, StringComparer.Ordinal)
+            .Select(snapshot => RememberAttached(AttachSidecars(snapshot, warnings)))
             .ToArray();
+        var ids = devices.Select(d => d.DeviceId).ToHashSet(StringComparer.Ordinal);
+        foreach (var id in _attached.Keys.Where(k => !ids.Contains(k)).ToArray()) _attached.Remove(id);
+        var active = devices.Select(d => QuotaPath(d.DeviceId)).ToHashSet(StringComparer.Ordinal);
+        foreach (var path in _quotaFiles.Keys.Where(k => !active.Contains(k)).ToArray()) _quotaFiles.Remove(path);
         return new UsageSyncReadResult(devices, warnings, files.Length) { ReusedFiles = reused };
+    }
+
+    private UsageSyncSnapshot RememberAttached(UsageSyncSnapshot snapshot)
+    {
+        if (!_files.Values.Any(c => ReferenceEquals(c.Snapshot.Rows, snapshot.Rows)))
+        {
+            _attached.Remove(snapshot.DeviceId);
+            return snapshot;
+        }
+        if (_attached.TryGetValue(snapshot.DeviceId,out var prior) && prior == snapshot) return prior;
+        if (_attached.ContainsKey(snapshot.DeviceId) || _attached.Count < MaxCachedFiles)
+            _attached[snapshot.DeviceId] = snapshot;
+        return snapshot;
+    }
+
+    private string QuotaPath(string id) => Path.Combine(RootPath, "quota", $"device-{id}.json");
+    private string HeartbeatPath(string id) => Path.Combine(RootPath, "heartbeats", $"device-{id}.json");
+
+    private void TryDeleteSidecar(string path)
+    {
+        _quotaFiles.Remove(path);
+        try { File.Delete(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { }
+    }
+
+    private long? ReadHeartbeat(string id)
+    {
+        var path = HeartbeatPath(id);
+        try
+        {
+            using var stream = File.OpenRead(path);
+            if (stream.Length > 1024) return null;
+            var value = JsonSerializer.Deserialize<Heartbeat>(stream);
+            return value?.DeviceId == id && value.SeenAtMs > 0 ? value.SeenAtMs : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException) { return null; }
+    }
+
+    private bool TryHeartbeat(string id, long now)
+    {
+        var old = ReadHeartbeat(id);
+        if (now <= 0 || old is { } prior && now >= prior && now - prior < HeartbeatInterval.TotalMilliseconds) return false;
+        var path = HeartbeatPath(id);
+        var temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using (var stream = new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, new Heartbeat(id,now));
+                stream.Flush(true);
+            }
+            File.Move(temp,path,true);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { return false; }
+        finally { try { File.Delete(temp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }
+    }
+
+    private UsageSyncSnapshot AttachSidecars(UsageSyncSnapshot snapshot, List<string> warnings)
+    {
+        var heartbeat = ReadHeartbeat(snapshot.DeviceId);
+        if (!snapshot.QuotaSeparate)
+            return snapshot with { HeartbeatAtMs = heartbeat, QuotaUpdatedAtMs = snapshot.Quota is null ? null : snapshot.UpdatedAtMs };
+        var path = QuotaPath(snapshot.DeviceId);
+        try
+        {
+            _quotaFiles.TryGetValue(path,out var prior);
+            var sidecar = LoadFile(path,prior,out var entry,out _);
+            if (entry is not null && (ReferenceEquals(prior,entry) || _quotaFiles.Values.Sum(c => c.Stamp.Size) + entry.Stamp.Size <= MaxCachedBytes))
+                _quotaFiles[path] = entry;
+            if (sidecar is not null && sidecar.DeviceId == snapshot.DeviceId && sidecar.Revision == snapshot.Revision &&
+                sidecar.UpdatedAtMs == snapshot.UpdatedAtMs && sidecar.Quota is not null)
+                return snapshot with { Quota = sidecar.Quota, HeartbeatAtMs = heartbeat, QuotaUpdatedAtMs = sidecar.UpdatedAtMs };
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException) { }
+        warnings.Add($"{snapshot.DeviceName}：配额快照未同步、超限或不可用；用量日报仍参与统计。");
+        return snapshot with { Quota = null, HeartbeatAtMs = heartbeat, QuotaUpdatedAtMs = null };
     }
 
     private UsageSyncSnapshot? LoadFile(string path, CachedFile? prior, out CachedFile? entry, out string? problem)
@@ -730,7 +876,7 @@ public sealed class UsageSyncFolder
             Math.Clamp(snapshot.TimezoneOffsetMinutes, -14 * 60, 14 * 60),
             NormalizeRows(snapshot.Rows),
             UsageSyncQuotaData.Normalize(snapshot.Quota),
-            HistoryPeakSpeedData.Normalize(snapshot.Peaks));
+            HistoryPeakSpeedData.Normalize(snapshot.Peaks)) { QuotaSeparate = snapshot.QuotaSeparate };
         if (FileStamp.Read(stream) != stamp)
         {
             problem = "文件正在更新，请稍后重试";
@@ -783,7 +929,14 @@ public sealed class UsageSyncFolder
         }
     }
 
-    private bool TryWriteSnapshot(UsageSyncSnapshot snapshot, string path)
+    private static bool Fits(UsageSyncSnapshot snapshot)
+    {
+        using var buffer = new SnapshotBuffer();
+        JsonSerializer.Serialize(buffer, snapshot, JsonOptions);
+        return !buffer.TooLarge;
+    }
+
+    private bool TryWriteSnapshot(UsageSyncSnapshot snapshot, string path, Dictionary<string,CachedFile>? cache = null)
     {
         using var buffer = new SnapshotBuffer();
         JsonSerializer.Serialize(buffer, snapshot, JsonOptions);
@@ -803,7 +956,7 @@ public sealed class UsageSyncFolder
             File.Move(temp, path, overwrite: true);
             // 写出的对象已清洗、排序。再次枚举冲突副本时仍按新文件的实际签名核对。
             var header = buffer.GetBuffer().AsSpan(0, (int)Math.Min(HeaderBytes, stamp.Size));
-            _files[path] = new CachedFile(stamp, header.ToArray(), _clock.GetTimestamp(), snapshot);
+            (cache ?? _files)[path] = new CachedFile(stamp, header.ToArray(), _clock.GetTimestamp(), snapshot);
             return true;
         }
         catch
@@ -841,13 +994,14 @@ public sealed class UsageSyncFolder
                 NonNegative(row.MeasuredOutputTokens),
                 NonNegative(row.MeasuredMs),
                 NonNegative(row.CostMicroUsd),
-                NonNegative(row.UnpricedRequests)));
+                NonNegative(row.UnpricedRequests)) { ProviderId = row.ProviderId?.Trim() });
         }
 
         return Array.AsReadOnly(cleaned
             .OrderBy(row => row.Day, StringComparer.Ordinal)
             .ThenBy(row => row.SourceId, StringComparer.Ordinal)
             .ThenBy(row => row.Model, StringComparer.Ordinal)
+            .ThenBy(row => row.ProviderId, StringComparer.Ordinal)
             .ToArray());
     }
 
@@ -862,7 +1016,7 @@ public sealed class UsageSyncFolder
     {
         if (ReferenceEquals(left, right)) return true;
         if (left is null || right is null) return false;
-        return right.Spend is not null && right.Observations is not null && left.AccountKey == right.AccountKey
+        return right.Spend is not null && right.Observations is not null && left.AccountKey == right.AccountKey && left.AttributionVersion == right.AttributionVersion
                && left.Spend.SequenceEqual(right.Spend)
                && left.Observations.SequenceEqual(right.Observations);
     }

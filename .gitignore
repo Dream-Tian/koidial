@@ -19,3 +19,6 @@ TestResults/
 
 # 本地参考仓库（只做设计/实现参考，不随本项目发布）
 references/
+
+# Local CLI caches (may contain logs)
+/.cache/

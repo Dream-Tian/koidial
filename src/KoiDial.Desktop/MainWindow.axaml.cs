@@ -22,8 +22,6 @@ namespace KoiDial;
 
 public partial class MainWindow : Window
 {
-    private readonly ChatGptQuotaClient _chatGptClient = new();
-    private readonly ZaiStartPlanQuotaClient _zaiStartPlanQuotaClient = new();
     private CancellationTokenSource _quotaNetworkSettings = new();
     private int _quotaReadVersion;
     private readonly QuotaEstimator _quotaEstimator = new();
@@ -31,8 +29,9 @@ public partial class MainWindow : Window
     private int _chatGptQuotaDeviceCount = 1;
     private string? _chatGptQuotaScopeHint;
     private string? _chatGptQuotaStaleHint;
+    private bool _chatGptQuotaPartialCoverage;
+    private string? _quotaRefreshNotice;
 
-    private WidgetChatGptQuotaSnapshot? _widgetChatGpt;
     private readonly DispatcherTimer _refreshTimer = new();
     private readonly DispatcherTimer _liveTimer = new();
     private readonly DispatcherTimer _refreshSpinTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
@@ -398,8 +397,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        App.Settings = App.Settings with { WindowCorner = "none" };
-        App.SettingsStore.Save(App.Settings);
+        if (!App.TrySaveSettings(App.Settings with { WindowCorner = "none" }))
+        { SetStatus(App.SettingsStore.LastSaveError ?? "设置保存失败"); return; }
         App.SyncSettingsWindow();
         SetStatus("已取消顶角固定，窗口可以自由移动。");
     }
@@ -464,8 +463,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        App.Settings = App.Settings with { MiniMode = enabled };
-        App.SettingsStore.Save(App.Settings);
+        if (!App.TrySaveSettings(App.Settings with { MiniMode = enabled }))
+        { SetStatus(App.SettingsStore.LastSaveError ?? "设置保存失败"); return; }
         RefreshWindowMode();
         App.SyncSettingsWindow();
         if (!enabled)
@@ -488,6 +487,8 @@ public partial class MainWindow : Window
         }
     }
 
+    private void QuotaProviders_Click(object? sender, RoutedEventArgs e) => App.ShowSettings("Plans");
+
     private void SettingsButton_Click(object? sender, RoutedEventArgs e) => App.ShowSettings();
 
     public async Task RefreshAfterSettingsAsync(bool networkChanged = false)
@@ -498,7 +499,6 @@ public partial class MainWindow : Window
             _quotaNetworkSettings = new CancellationTokenSource();
             previous.Cancel();
             previous.Dispose();
-            _widgetChatGpt = null;
             if (!App.Settings.ChatGptQuotaEnabled) await ReadQuotaAsync(forceWidgetReload: true);
         }
 
@@ -539,6 +539,16 @@ public partial class MainWindow : Window
         {
             _ = RefreshLiveAsync();
         }
+        else if (_quotaHasRendered)
+        {
+            var chat = _lastChatGptQuota;
+            if (!App.Settings.ChatGptQuotaEnabled ||
+                chat is { LoggedIn: true } && chat.AccountKey != ChatGptQuotaClient.CurrentAccountKey) chat = null;
+            var ids = App.Settings.EffectiveCodingPlanAccounts.Select(a => a.Id).ToHashSet();
+            RenderQuotaPage(chat, App.Settings.IsLiveSourceEnabled(LiveSources.ZCode) ? _lastStartPlans : [],
+                _lastPlanResults.Where(p => p.AccountId is not null && ids.Contains(p.AccountId)).ToArray(),
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        }
     }
 
     private async void RefreshButton_Click(object? sender, RoutedEventArgs e)
@@ -556,6 +566,7 @@ public partial class MainWindow : Window
 
     private async Task RefreshAsync(bool forceWidgetReload = false)
     {
+        _quotaRefreshNotice = null;
         _refreshesInProgress++;
         var started = Stopwatch.StartNew();
         if (_refreshesInProgress == 1)
@@ -605,6 +616,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_quotaRefreshNotice is { } quotaNotice)
+        {
+            ToolTip.SetTip(RefreshButton, quotaNotice);
+            SetRefreshFeedbackState(RefreshFeedbackState.Error);
+            return;
+        }
         var seconds = App.LastRefreshDuration?.TotalSeconds ?? 0;
         var summary = $"刷新成功 · {seconds:0.0} 秒";
         ToolTip.SetTip(RefreshButton, string.IsNullOrWhiteSpace(detail)
@@ -760,20 +777,54 @@ public partial class MainWindow : Window
             : text;
     }
 
+    private bool _quotaHasRendered;
+    private IReadOnlyList<CodingPlanResult> _lastPlanResults = [];
+    private ChatGptQuotaSnapshot? _lastChatGptQuota;
+    private long? _lastChatGptCheckedAt;
+    private IReadOnlyList<ZaiStartPlanQuotaSnapshot> _lastStartPlans = [];
+    internal string CodingPlanStatus(string accountId)
+    {
+        return FormatCodingPlanStatus(_lastPlanResults.FirstOrDefault(r => r.AccountId == accountId));
+    }
+
+    private static string FormatCodingPlanStatus(CodingPlanResult? row)
+    {
+        var status = row is { Windows.Count: > 0 } ? $"已获取 {row.Windows.Count} 个额度窗口。" :
+            row?.Notice ?? "账号已保存，暂未获取有效额度。";
+        return status + (row?.CheckedAtUnixSeconds is { } time ? $" 最近检查 {FormatQuotaCheckTime(time)}。" : "");
+    }
+
+    internal async Task<string> RefreshCodingPlansAsync(string accountId)
+    {
+        var ct = _quotaNetworkSettings.Token;
+        if (ct.IsCancellationRequested) return "查询设置已更改，请重试。";
+        var version = ++_quotaReadVersion;
+        try
+        {
+            var snapshot = await App.ReadQuotaSnapshotAsync(App.Settings, false, ct, accountId);
+            if (ct.IsCancellationRequested) return "查询设置已更改，请重试。";
+            var status = FormatCodingPlanStatus(snapshot.CodingPlans.FirstOrDefault(r => r.AccountId == accountId));
+            if (version != _quotaReadVersion) return status;
+            _lastChatGptQuota = snapshot.ChatGpt;
+            _lastChatGptCheckedAt = snapshot.ChatGptCheckedAtUnixSeconds;
+            _lastStartPlans = snapshot.StartPlans;
+            RenderQuotaPage(snapshot.ChatGpt, snapshot.StartPlans, snapshot.CodingPlans, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            return status;
+        }
+        catch (OperationCanceledException) { return "查询设置已更改，请重试。"; }
+    }
+
     private async Task ReadQuotaAsync(bool forceWidgetReload = false)
     {
         if (_quotaNetworkSettings.IsCancellationRequested) return;
         var version = ++_quotaReadVersion;
         var ct = _quotaNetworkSettings.Token;
-        ChatGptQuotaSnapshot? chatGpt;
-        try
-        {
-            chatGpt = await ReadChatGptQuotaAsync(ct);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            return;
-        }
+        QuotaRuntimeSnapshot snapshot;
+        try { snapshot = await App.ReadQuotaSnapshotAsync(App.Settings, forceWidgetReload, ct); }
+        catch (OperationCanceledException) { return; }
+        var chatGpt = snapshot.ChatGpt;
+        var plans = snapshot.CodingPlans;
+        var start = snapshot.StartPlans;
         if (version != _quotaReadVersion || ct.IsCancellationRequested) return;
         var estimates = await ReadChatGptQuotaEstimatesAsync(chatGpt);
         if (version != _quotaReadVersion || ct.IsCancellationRequested) return;
@@ -787,82 +838,98 @@ public partial class MainWindow : Window
         _chatGptQuotaDeviceCount = estimates.DeviceCount;
         _chatGptQuotaScopeHint = estimates.ScopeHint;
         _chatGptQuotaStaleHint = estimates.StaleHint;
-        _widgetChatGpt = chatGpt is null ? null : new WidgetChatGptQuotaSnapshot(
-            chatGpt.Message, chatGpt.PlanName, ToWidgetWindow(chatGpt.Primary), ToWidgetWindow(chatGpt.Secondary),
-            DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        var zaiQuota = ReadZaiStartPlanQuota();
+        _chatGptQuotaPartialCoverage = estimates.PartialCoverage;
+        _quotaRefreshNotice = plans.Any(p => p.Notice is not null) ||
+            chatGpt is { Primary: null, Secondary: null }
+            ? "用量刷新完成，部分配额未取得，请查看配额页。" : null;
+        _lastChatGptQuota = chatGpt;
+        _lastStartPlans = start;
+        _lastChatGptCheckedAt = chatGpt is null ? null : snapshot.ChatGptCheckedAtUnixSeconds;
+        RenderQuotaPage(chatGpt, start, plans, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        PublishWidgetSnapshot(WidgetKind.Quota, forceWidgetReload);
+    }
+
+    private void RenderQuotaPage(ChatGptQuotaSnapshot? chatGpt, IReadOnlyList<ZaiStartPlanQuotaSnapshot> start,
+        IReadOnlyList<CodingPlanResult> plans, long now)
+    {
+        _quotaHasRendered = true;
+        var grants = start.Select(s => s.ActiveAt(now)).OfType<ZaiStartPlanQuotaSnapshot>().ToArray();
+        _lastPlanResults = plans.Select(p => p.At(now)).ToArray();
+        var coding = _lastPlanResults.Where(p => p.Windows.Count != 0).ToArray();
 
         QuotaList.Children.Clear();
-        if (chatGpt is { } chatQuota)
+        var localToday = DateOnly.FromDateTime(DateTimeOffset.FromUnixTimeSeconds(now).LocalDateTime);
+        var notices = _lastPlanResults.Where(p => p.Notice is not null).Select(p =>
+            $"{p.DisplayTitle}：{p.Notice}" +
+            (p.CheckedAtUnixSeconds is { } time ? $" · 检查于 {FormatQuotaCheckTime(time)}" : "") +
+            (CodingPlanAccount.ExpiryNote(p.EndsOn, localToday) is { } expiry ? $" · {expiry}" : "")).ToList();
+        var windows = new[] {chatGpt?.Primary, chatGpt?.Secondary}.OfType<ChatGptQuotaWindow>()
+            .Where(w => w.ResetAtUnixSeconds is not > 0 || (w.ResetAtUnixSeconds > now && w.ResetAtUnixSeconds <= 253402300799L))
+            .ToArray();
+        if (chatGpt is { } chatQuota && windows.Length != 0)
         {
-            QuotaList.Children.Add(new TextBlock
+            QuotaList.Children.Add(new TextBlock { Text = chatQuota.PlanName is { Length: > 0 } plan ? $"ChatGPT · {plan}" : "ChatGPT",
+                FontSize = 11, Foreground = Brush("AppTextBrush"), Margin = new Thickness(0, 0, 0, 2) });
+            foreach (var w in windows) AddChatGptWindowRow(ShortWindowLabel(w.WindowSeconds), w, FindChatGptEstimate(w));
+            QuotaList.Children.Add(new TextBlock { Text = BuildQuotaEstimateNote() + (_lastChatGptCheckedAt is { } checkedAt ? $"；更新 {FormatQuotaCheckTime(checkedAt)}" : ""), FontSize = 10, Foreground = Brush("AppMutedBrush"),
+                Margin = new Thickness(4, 7, 4, 2), TextWrapping = TextWrapping.Wrap });
+        }
+        else if (chatGpt is { Primary: null, Secondary: null } unavailable)
+            notices.Add(unavailable.Message);
+
+        foreach (var grant in grants) AddZaiStartPlanQuotaBlock(grant);
+        foreach (var plan in coding) AddCodingPlanBlock(plan, localToday);
+
+        if (windows.Length == 0 && grants.Length == 0 && coding.Length == 0)
+            QuotaList.Children.Add(new TextBlock { Text = "暂无有效配额。点「管理供应商」连接套餐；Codex 官方登录和 ZCode 有效额度会自动显示。",
+                FontSize = 11, Foreground = Brush("AppMutedBrush"), Margin = new Thickness(0, 8, 0, 4), TextWrapping = TextWrapping.Wrap });
+        if (notices.Count > 0)
+            QuotaList.Children.Add(new TextBlock { Text = string.Join("\n", notices), FontSize = 10,
+                Foreground = Brush("AppMutedBrush"), Margin = new Thickness(4, 5), TextWrapping = TextWrapping.Wrap });
+
+        var sources = grants.Length + coding.Length + (windows.Length > 0 ? 1 : 0);
+        QuotaPageSummary.Text = sources > 1 ? $"{sources} 份有效配额" :
+            coding.FirstOrDefault()?.DisplayTitle ?? JoinSummary(windows.Length == 0 ? null :
+                chatGpt! with { Primary = windows[0], Secondary = windows.ElementAtOrDefault(1) }, grants.FirstOrDefault());
+        QuotaStatus.Text = chatGpt?.Message ?? "配额已刷新";
+        QuotaStatus.IsVisible = false;
+        if (_historyRows.Count == 0) SetStatus(QuotaStatus.Text);
+    }
+
+    private static string FormatQuotaCheckTime(long epoch) =>
+        DateTimeOffset.FromUnixTimeSeconds(epoch).LocalDateTime.ToString("MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
+
+    private void AddCodingPlanBlock(CodingPlanResult plan, DateOnly today)
+    {
+        QuotaList.Children.Add(new TextBlock { Text = plan.DisplayTitle, FontSize = 11, Foreground = Brush("AppTextBrush"),
+            Margin = new Thickness(0, QuotaList.Children.Count > 0 ? 12 : 0, 0, 2) });
+        foreach (var w in plan.Windows)
+        {
+            var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto"), ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            grid.Children.Add(new TextBlock { Text = w.Label, FontSize = 12, Foreground = Brush("AppTextBrush") });
+            if (w.ResetsAt is { } until)
             {
-                Text = chatQuota.PlanName is { Length: > 0 } plan ? $"ChatGPT · {plan}" : "ChatGPT",
-                FontSize = 11,
-                FontWeight = FontWeight.Normal,
-                Foreground = Brush("AppTextBrush"),
-                Margin = new Thickness(0, 0, 0, 2)
-            });
-            if (chatQuota.Primary is null && chatQuota.Secondary is null)
-            {
-                QuotaList.Children.Add(new TextBlock
-                {
-                    Text = chatQuota.Message,
-                    FontSize = 11,
-                    Foreground = Brush("AppMutedBrush"),
-                    Margin = new Thickness(0, 4, 0, 5),
-                    TextWrapping = TextWrapping.Wrap
-                });
+                var t = new TextBlock { Text = $"重置 {DateTimeOffset.FromUnixTimeSeconds(until).LocalDateTime:MM/dd HH:mm}",
+                    FontSize = 10, Foreground = Brush("AppMutedBrush"), HorizontalAlignment = HorizontalAlignment.Right };
+                Grid.SetColumn(t, 1); grid.Children.Add(t);
             }
-            else
-            {
-                foreach (var window in new[] { chatQuota.Primary, chatQuota.Secondary })
-                {
-                    if (window is not null)
-                    {
-                        AddChatGptWindowRow(ShortWindowLabel(window.WindowSeconds), window, FindChatGptEstimate(window));
-                    }
-                }
-
-                QuotaList.Children.Add(new TextBlock
-                {
-                    Text = BuildQuotaEstimateNote(),
-                    FontSize = 10,
-                    Foreground = Brush("AppMutedBrush"),
-                    Margin = new Thickness(4, 7, 4, 2),
-                    TextWrapping = TextWrapping.Wrap
-                });
-            }
+            var color = Brush(w.UsedPercent >= 80 ? "AppOrangeBrush" : "AppAccentBrush");
+            var bar = new Controls.QuotaBar { Value = w.UsedPercent, Height = 5, Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center, TrackBrush = Brush("AppBorderBrush"), FillBrush = color };
+            Grid.SetRow(bar, 1); grid.Children.Add(bar);
+            var val = new TextBlock { Text = $"已用 {w.UsedPercent:0.#}%", FontSize = 11,
+                HorizontalAlignment = HorizontalAlignment.Right, Foreground = Brush("AppTextBrush") };
+            Grid.SetRow(val, 1); Grid.SetColumn(val, 1); grid.Children.Add(val);
+            QuotaList.Children.Add(new Border { Padding = new Thickness(4), Child = grid });
         }
-
-        if (zaiQuota is not null)
-        {
-            AddZaiStartPlanQuotaBlock(zaiQuota);
-        }
-
-        if (chatGpt is null && zaiQuota is null)
-        {
-            QuotaList.Children.Add(new TextBlock
-            {
-                Text = App.Settings.ChatGptQuotaEnabled
-                    ? "检测到 Codex 的 ChatGPT 官方登录时会自动显示 ChatGPT 额度。"
-                    : "配额查询已关闭，可在「设置 → 通用 → 网络」中开启。",
-                FontSize = 11,
-                Foreground = Brush("AppMutedBrush"),
-                Margin = new Thickness(0, 12, 0, 5),
-                TextWrapping = TextWrapping.Wrap
-            });
-        }
-
-        QuotaPageSummary.Text = JoinSummary(chatGpt, zaiQuota);
-        QuotaStatus.Text = chatGpt?.Message ?? "已用百分比";
-        QuotaStatus.IsVisible = chatGpt is not { Primary: not null } and not { Secondary: not null };
-        if (_historyRows.Count == 0)
-        {
-            SetStatus(QuotaStatus.Text);
-        }
-
-        PublishWidgetSnapshot(WidgetKind.Quota, forceWidgetReload);
+        var meta = new List<string>();
+        if (plan.CheckedAtUnixSeconds is { } timestamp) meta.Add($"更新 {FormatQuotaCheckTime(timestamp)}");
+        var expiry = CodingPlanAccount.ExpiryNote(plan.EndsOn, today);
+        if (expiry is not null) meta.Add(expiry);
+        if (meta.Count != 0)
+            QuotaList.Children.Add(new TextBlock { Text = string.Join(" · ", meta), FontSize = 10,
+                Foreground = Brush(plan.EndsOn is { } ends && ends.DayNumber - today.DayNumber <= 7 ? "AppOrangeBrush" : "AppMutedBrush"),
+                Margin = new Thickness(4, 4, 4, 2), TextWrapping = TextWrapping.Wrap });
     }
 
     private static string JoinSummary(ChatGptQuotaSnapshot? chatGpt, ZaiStartPlanQuotaSnapshot? zai)
@@ -906,6 +973,8 @@ public partial class MainWindow : Window
 
     private string BuildQuotaEstimateNote()
     {
+        if (_chatGptQuotaPartialCoverage)
+            return "金额仅统计已确认账号时间段，旧记录与断档不计；官方额度百分比不受影响。";
         if (!string.IsNullOrEmpty(_chatGptQuotaStaleHint))
         {
             return $"已合并同账号设备的 Codex 花费；{_chatGptQuotaStaleHint}";
@@ -917,35 +986,6 @@ public partial class MainWindow : Window
         }
 
         return "金额按本机 Codex 花费与官方 API 价目表估算；≈ 为上限估算，悬停可看范围与置信度";
-    }
-
-    /// <summary>
-    /// 关闭查询或没有官方登录时不发送请求。
-    /// </summary>
-    private async Task<ChatGptQuotaSnapshot?> ReadChatGptQuotaAsync(CancellationToken ct)
-    {
-        var settings = App.Settings;
-        if (!settings.ChatGptQuotaEnabled || !ChatGptQuotaClient.HasOfficialLogin) return null;
-        return await _chatGptClient.ReadAsync(settings.ChatGptBaseUrl, settings.EffectiveProxyAddress, ct,
-            approvedOrigin: settings.ApprovedChatGptOrigin);
-    }
-
-    /// <summary>
-    /// Start Plan 的额度由 ZCode 自己查询后写进 ~/.zcode/v2/logs。这里只读那份日志，
-    /// 不读取、不解密 ZCode 的登录凭据。用户关闭 ZCode 来源时也不显示。
-    /// </summary>
-    private ZaiStartPlanQuotaSnapshot? ReadZaiStartPlanQuota()
-    {
-        if (!App.Settings.IsLiveSourceEnabled(LiveSources.ZCode)) return null;
-        try
-        {
-            return _zaiStartPlanQuotaClient.ReadLatest();
-        }
-        catch (Exception exception)
-        {
-            Debug.WriteLine($"读取 Z.ai Start Plan 配额失败：{exception}");
-            return null;
-        }
     }
 
     private void AddZaiStartPlanQuotaBlock(ZaiStartPlanQuotaSnapshot quota)
@@ -964,7 +1004,7 @@ public partial class MainWindow : Window
         });
         foreach (var bucket in quota.Buckets)
         {
-            AddZaiStartPlanQuotaRow(bucket, quota, nowSeconds);
+            AddZaiStartPlanQuotaRow(bucket, quota);
         }
 
         QuotaList.Children.Add(new TextBlock
@@ -977,23 +1017,8 @@ public partial class MainWindow : Window
         });
     }
 
-    private void AddZaiStartPlanQuotaRow(ZaiStartPlanQuotaBucket bucket, ZaiStartPlanQuotaSnapshot quota,
-        long nowSeconds)
+    private void AddZaiStartPlanQuotaRow(ZaiStartPlanQuotaBucket bucket, ZaiStartPlanQuotaSnapshot quota)
     {
-        if (bucket.ExpiresAtUnixSeconds is { } expiresAt && expiresAt <= nowSeconds)
-        {
-            var expiredAt = DateTimeOffset.FromUnixTimeSeconds(expiresAt).LocalDateTime;
-            QuotaList.Children.Add(new TextBlock
-            {
-                Text = $"{bucket.ModelName} · 已在 {expiredAt:MM/dd HH:mm} 过期（已用 {bucket.UsedPercent:0.#}%）",
-                FontSize = 11,
-                Foreground = Brush("AppMutedBrush"),
-                Margin = new Thickness(4, 4, 4, 2),
-                TextWrapping = TextWrapping.Wrap
-            });
-            return;
-        }
-
         var usedPercent = bucket.UsedPercent;
         var warning = usedPercent >= 80;
         var grid = new Grid
@@ -1087,6 +1112,10 @@ public partial class MainWindow : Window
     private static string BuildZaiStartPlanNote(ZaiStartPlanQuotaSnapshot quota, long nowSeconds)
     {
         var text = "Start Plan 为一次性额度，不按 5 小时 / 周重置，到期作废。";
+        var nextExpiry = quota.Buckets.Where(b => b.ExpiresAtUnixSeconds > nowSeconds)
+            .Select(b => b.ExpiresAtUnixSeconds).Min();
+        if (nextExpiry is { } expiry && expiry - nowSeconds <= 7 * 86400)
+            text += $" 最近一份额度将在 {Math.Max(1, (int)Math.Ceiling((expiry - nowSeconds) / 86400d))} 天内到期。";
         if (quota.CapturedAtUnixSeconds <= 0) return text;
         var captured = DateTimeOffset.FromUnixTimeSeconds(quota.CapturedAtUnixSeconds).LocalDateTime;
         text += $" 来自 ZCode 最近一次额度查询（{captured:MM/dd HH:mm}）";
@@ -1121,7 +1150,7 @@ public partial class MainWindow : Window
     }
 
     private sealed record QuotaDetails(IReadOnlyList<QuotaWindowEstimate> Estimates, int DeviceCount,
-        string? ScopeHint, string? StaleHint)
+        string? ScopeHint, string? StaleHint, bool PartialCoverage = false)
     {
         public static QuotaDetails Empty { get; } = new([], 1, null, null);
     }
@@ -1135,12 +1164,14 @@ public partial class MainWindow : Window
     {
         string? scopeHint = null;
         string? staleHint = null;
-        if (chatQuota is null || !App.Settings.CodexLiveEnabled)
+        if (chatQuota is null || chatQuota.AccountKey is null || !App.Settings.CodexLiveEnabled)
         {
             return QuotaDetails.Empty;
         }
 
         var nowMs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        if (ChatGptQuotaClient.CurrentAccountKey != chatQuota.AccountKey) return QuotaDetails.Empty;
+        App.QuotaAttribution.Observe(chatQuota.AccountKey, nowMs);
         var current = new List<LiveQuotaObservation>();
         foreach (var window in new[] { chatQuota.Primary, chatQuota.Secondary })
         {
@@ -1168,27 +1199,31 @@ public partial class MainWindow : Window
         {
             // 合并设备数据和估算放在后台执行。只在请求版本、账号仍匹配时更新界面。
             var history = await App.HistoryReader.ReadCodexQuotaHistoryAsync(nowMs).ConfigureAwait(false);
-            var observations = history.QuotaObservations.Concat(current).ToList();
-            var responses = history.Responses.ToList();
+            var accountKey = chatQuota.AccountKey;
+            var scoped = App.QuotaAttribution.Filter(accountKey, history, nowMs);
+            var fullyCoveredNow = current.Where(w => w.ResetAtMs is { } reset &&
+                App.QuotaAttribution.Covers(accountKey, reset - w.WindowMinutes * 60000L, nowMs)).ToArray();
+            var partialCoverage = fullyCoveredNow.Length != current.Count || scoped.Responses.Count != history.Responses.Count;
+            var observations = scoped.QuotaObservations.Concat(fullyCoveredNow).ToList();
+            var responses = scoped.Responses.ToList();
 
             var state = CurrentSyncState(App.Settings);
             var remoteDevices = state?.Devices
                 .Where(device => !string.Equals(device.DeviceId, App.LocalDeviceId, StringComparison.OrdinalIgnoreCase))
                 .ToArray() ?? [];
-            var accountKey = chatQuota.AccountKey;
             var mergedDevices = 0;
             var staleDevices = new List<string>();
             if (accountKey is not null)
             {
                 foreach (var device in remoteDevices)
                 {
-                    if (device.Quota is not { } quota
+                    if (device.Quota is not { AttributionVersion: 1 } quota
                         || !string.Equals(quota.AccountKey, accountKey, StringComparison.Ordinal))
                     {
                         continue;
                     }
 
-                    if (UsageSyncQuotaData.IsSnapshotStale(device.UpdatedAtMs, nowMs))
+                    if (UsageSyncQuotaData.IsSnapshotStale(device.QuotaUpdatedAtMs ?? device.UpdatedAtMs, nowMs))
                     {
                         staleDevices.Add(device.DeviceName);
                     }
@@ -1201,6 +1236,7 @@ public partial class MainWindow : Window
 
             if (staleDevices.Count > 0)
             {
+                partialCoverage = true;
                 var names = string.Join("、", staleDevices.Distinct(StringComparer.OrdinalIgnoreCase));
                 var staleHours = UsageSyncQuotaData.StaleAfterMs / 3_600_000L;
                 staleHint =
@@ -1226,7 +1262,12 @@ public partial class MainWindow : Window
             var estimates = _quotaEstimator.Estimate(distinctObservations, responses, nowMs, current);
             var count = mergedDevices + 1;
             if (count > 1) estimates = estimates.Select(item => item with { DeviceCount = count }).ToArray();
-            return new QuotaDetails(estimates, count, scopeHint, staleHint);
+            if (partialCoverage)
+                scopeHint = string.Join("；", new[] { scopeHint, "仅计入已确认账号时间段；切换/离线期间与未知历史不计。金额为已归属的下界。" }
+                    .Where(v => !string.IsNullOrWhiteSpace(v)));
+            if (App.QuotaAttribution.PersistenceWarning is { } warning)
+                scopeHint = string.Join("；", new[] { scopeHint, warning }.Where(v => !string.IsNullOrWhiteSpace(v)));
+            return new QuotaDetails(estimates, count, scopeHint, staleHint, partialCoverage);
         }
         catch (Exception exception)
         {
@@ -1364,7 +1405,13 @@ public partial class MainWindow : Window
             return text;
         }
 
-        var lowerPrefix = estimate.UnpricedRequests > 0 ? "≥" : string.Empty;
+        if (_chatGptQuotaPartialCoverage && estimate.UsedUsd <= 0)
+        {
+            text.Text = "金额待归属";
+            text.Foreground = Brush("AppMutedBrush");
+            return text;
+        }
+        var lowerPrefix = estimate.UnpricedRequests > 0 || _chatGptQuotaPartialCoverage ? "≥" : string.Empty;
         var amount = $"{lowerPrefix}US${FormatQuotaUsd(estimate.UsedUsd)}";
         if (estimate.CapUsd is { } cap)
         {
@@ -1776,7 +1823,7 @@ public partial class MainWindow : Window
             now,
             _lastSuccessfulRefreshUtc,
             _lastRefreshHadError,
-            _widgetChatGpt);
+            App.CurrentWidgetQuota());
         MacWidgetSnapshotPublisher.Publish(snapshot, kind, force);
     }
 

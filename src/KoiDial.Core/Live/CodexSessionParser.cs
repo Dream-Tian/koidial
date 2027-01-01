@@ -21,6 +21,8 @@ internal sealed class CodexSessionParser : ILiveSessionParser
     private string? _metaThreadId;
     private string? _parentSessionId;
     private string? _model;
+    private string? _provider;
+    private bool? _fastMode;
     private string? _project;
     private long? _pendingStartMs;
     private bool _streaming;
@@ -50,6 +52,8 @@ internal sealed class CodexSessionParser : ILiveSessionParser
         _metaThreadId = null;
         _parentSessionId = null;
         _model = null;
+        _provider = null;
+        _fastMode = null;
         _project = null;
         _pendingStartMs = null;
         _streaming = false;
@@ -84,7 +88,7 @@ internal sealed class CodexSessionParser : ILiveSessionParser
         long? InFlightStartMs,
         long? LastLineMs,
         long MalformedLines,
-        string? ParentSessionId);
+        string? ParentSessionId, string? Provider = null, bool? FastMode = null);
 
     public string SaveState() => JsonSerializer.Serialize(new State(
         _fileCreatedMs,
@@ -103,7 +107,7 @@ internal sealed class CodexSessionParser : ILiveSessionParser
         _inFlightStartMs,
         _lastLineMs,
         MalformedLines,
-        _parentSessionId));
+        _parentSessionId, _provider, _fastMode));
 
     public void RestoreState(string json)
     {
@@ -114,6 +118,8 @@ internal sealed class CodexSessionParser : ILiveSessionParser
         _metaThreadId = state.MetaThreadId;
         _parentSessionId = state.ParentSessionId;
         _model = state.Model;
+        _provider = state.Provider;
+        _fastMode = state.FastMode;
         _project = state.Project;
         _pendingStartMs = state.PendingStartMs;
         _streaming = state.Streaming;
@@ -214,6 +220,7 @@ internal sealed class CodexSessionParser : ILiveSessionParser
 
         switch (type)
         {
+            case "thread_settings":
             case "turn_context":
                 ApplyTurnContext(payload);
                 break;
@@ -242,6 +249,8 @@ internal sealed class CodexSessionParser : ILiveSessionParser
         }
 
         _fileCreatedMs = ts;
+        _provider = ProviderMetadata.Read(payload);
+        _fastMode = ProviderMetadata.Fast(payload);
         if (payload.TryGetProperty("subagent_history_start_ordinal", out var startOrdinal))
         {
             _subagentStartOrdinal = LiveJson.OrdinalValue(startOrdinal);
@@ -270,6 +279,10 @@ internal sealed class CodexSessionParser : ILiveSessionParser
 
     private void ApplyTurnContext(JsonElement payload)
     {
+        _provider = ProviderMetadata.Read(payload) ?? _provider;
+        if (payload.TryGetProperty("service_tier", out var tier) && tier.ValueKind == JsonValueKind.Null)
+            _fastMode = false;
+        else _fastMode = ProviderMetadata.Fast(payload) ?? _fastMode;
         var model = LiveJson.String(payload, "model");
         if (model is not null)
         {
@@ -415,7 +428,12 @@ internal sealed class CodexSessionParser : ILiveSessionParser
             usage.Output,
             usage.Reasoning,
             _streaming ? _firstOutputMs : null,
-            true));
+            true)
+        {
+            ProviderId = ProviderMetadata.Read(payload) ?? _provider,
+            FastMode = ProviderMetadata.Fast(payload) ?? _fastMode,
+            CacheWrite1hInputTokens = Math.Min(usage.CacheWriteInput, ProviderMetadata.CacheWrite1h(usageObject))
+        });
 
         AfterUsage(ts);
     }
@@ -471,7 +489,12 @@ internal sealed class CodexSessionParser : ILiveSessionParser
             tokens.Usage.Output,
             tokens.Usage.Reasoning,
             _streaming ? _firstOutputMs : null,
-            true));
+            true)
+        {
+            ProviderId = ProviderMetadata.Read(payload) ?? _provider,
+            FastMode = ProviderMetadata.Fast(payload) ?? _fastMode,
+            CacheWrite1hInputTokens = Math.Min(tokens.Usage.CacheWriteInput, ProviderMetadata.CacheWrite1h(lastObject))
+        });
 
         AfterUsage(ts);
     }
