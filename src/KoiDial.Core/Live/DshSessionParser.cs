@@ -31,6 +31,7 @@ internal sealed class DshSessionParser : ILiveSessionParser
         Reset();
     }
 
+    public ToolCallCollector? Tools { get; set; }
     public long MalformedLines { get; private set; }
 
     public void Reset()
@@ -265,6 +266,7 @@ internal sealed class DshSessionParser : ILiveSessionParser
             : null;
         var key = messageId ?? $"dsh:{_sessionId ?? "None"}:{seqText ?? "None"}";
 
+        if (hasMessage) Tools?.Blocks(message, ts, _isSubagent, key);
         if (!_claim(key))
         {
             return;

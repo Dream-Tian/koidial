@@ -41,7 +41,9 @@ public sealed record UsageSyncViewState(
             var prior = previous.Devices[i];
             if (current.DeviceId != prior.DeviceId || current.DeviceName != prior.DeviceName
                 || !ReferenceEquals(current.Rows, prior.Rows)
-                || !ReferenceEquals(current.Peaks, prior.Peaks)) return false;
+                || !ReferenceEquals(current.Peaks, prior.Peaks)
+                || current.ToolsSeparate != prior.ToolsSeparate
+                || !ReferenceEquals(current.ToolCalls, prior.ToolCalls)) return false;
         }
         return true;
     }

@@ -25,6 +25,10 @@ public sealed record UsageSyncSnapshot(
 {
     [JsonPropertyName("quota_separate"), JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
     public bool QuotaSeparate { get; init; }
+    [JsonPropertyName("tools_separate"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ToolsSeparate { get; init; }
+    [JsonPropertyName("tool_calls"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<DailyToolUsage>? ToolCalls { get; init; }
     [JsonIgnore] public long? HeartbeatAtMs { get; init; }
     [JsonIgnore] public long? QuotaUpdatedAtMs { get; init; }
 }
@@ -455,15 +459,19 @@ public sealed class UsageSyncFolder
     private Dictionary<string, CachedFile> _files = new(StringComparer.Ordinal);
     private readonly TimeProvider _clock;
     private readonly Dictionary<string, CachedFile> _quotaFiles = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CachedFile> _toolFiles = new(StringComparer.Ordinal);
     private readonly Dictionary<string, UsageSyncSnapshot> _attached = new(StringComparer.Ordinal);
     private (long Revision, UsageSyncQuota Quota)? _oversizedQuota;
+    private (long Revision, IReadOnlyList<DailyToolUsage> Rows)? _oversizedTools;
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromMinutes(15);
     private sealed record Heartbeat([property: JsonPropertyName("device_id")] string DeviceId,
         [property: JsonPropertyName("seen_at_ms")] long SeenAtMs);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
-        WriteIndented = false
+        WriteIndented = false,
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        Converters = { new JsonStringEnumConverter<ToolCallKind>(JsonNamingPolicy.SnakeCaseLower) }
     };
 
     private readonly object _gate = new();
@@ -486,7 +494,17 @@ public sealed class UsageSyncFolder
     /// <summary>用户主动核对目录时强制重新解析，内容相同仍然不改写快照。</summary>
     public void InvalidateCache()
     {
-        lock (_gate) { _files.Clear(); _quotaFiles.Clear(); _attached.Clear(); _oversizedQuota = null; }
+        lock (_gate) ClearCache();
+    }
+
+    private void ClearCache()
+    {
+        _files.Clear();
+        _quotaFiles.Clear();
+        _toolFiles.Clear();
+        _attached.Clear();
+        _oversizedQuota = null;
+        _oversizedTools = null;
     }
 
     /// <summary>一写一读：先把本机快照写到自己的文件，再读回所有设备。</summary>
@@ -497,6 +515,7 @@ public sealed class UsageSyncFolder
     /// <param name="nowMs">快照更新时刻，Unix 毫秒。</param>
     /// <param name="forceWrite">即使内容没变也递增 revision 写一份。</param>
     /// <param name="peaks">本机按日、来源、模型计算的实测峰值；旧版调用不传时保持缺省。</param>
+    /// <param name="toolCalls">本机的每日工具汇总。未加载时传 null，清空后传空数组。</param>
     public UsageSyncFolderWriteResult PublishAndRead(
         string deviceId,
         string deviceName,
@@ -505,7 +524,8 @@ public sealed class UsageSyncFolder
         long nowMs,
         bool forceWrite = false,
         UsageSyncQuota? quota = null,
-        IReadOnlyList<HistoryPeakSpeedSample>? peaks = null)
+        IReadOnlyList<HistoryPeakSpeedSample>? peaks = null,
+        IReadOnlyList<DailyToolUsage>? toolCalls = null)
     {
         var normalizedId = NormalizeDeviceId(deviceId);
         var normalizedName = UsageSyncIdentity.NormalizeDeviceName(deviceName);
@@ -515,14 +535,11 @@ public sealed class UsageSyncFolder
         {
             if (!Directory.Exists(RootPath))
             {
-                _files.Clear();
-                _quotaFiles.Clear();
-                _attached.Clear();
-                _oversizedQuota = null;
+                ClearCache();
                 throw new DirectoryNotFoundException($"同步文件夹不存在：{RootPath}");
             }
 
-            if (forceWrite) { _files.Clear(); _quotaFiles.Clear(); _attached.Clear(); _oversizedQuota = null; }
+            if (forceWrite) ClearCache();
             Directory.CreateDirectory(DevicesPath);
             var path = Path.Combine(DevicesPath, $"device-{normalizedId}.json");
             var before = ReadLocked(path, out var localFile);
@@ -547,6 +564,8 @@ public sealed class UsageSyncFolder
                 ? own.Quota : UsageSyncQuotaData.Normalize(quota);
             var normalizedPeaks = own is not null && PeaksEqual(own.Peaks, peaks)
                 ? own.Peaks : HistoryPeakSpeedData.Normalize(peaks);
+            var normalizedTools = toolCalls is null ? own?.ToolCalls : ToolUsage.Normalize(toolCalls);
+            var publishTools = normalizedTools != null || toolCalls == null && own?.ToolsSeparate == true;
             var same = !needsRecovery && own is not null
                        && own.DeviceName == normalizedName
                        && own.TimezoneOffsetMinutes == offset
@@ -555,7 +574,11 @@ public sealed class UsageSyncFolder
                            own.Quota is null && _oversizedQuota is { } tooLarge && tooLarge.Revision == own.Revision &&
                            QuotasEqual(tooLarge.Quota, normalizedQuota))
                        && own.QuotaSeparate == (normalizedQuota is not null)
-                       && PeaksEqual(own.Peaks, normalizedPeaks);
+                       && PeaksEqual(own.Peaks, normalizedPeaks)
+                       && own.ToolsSeparate == publishTools
+                       && (ToolsEqual(own.ToolCalls, normalizedTools) ||
+                           own.ToolCalls is null && _oversizedTools is { } largeTools && largeTools.Revision == own.Revision &&
+                           ToolsEqual(largeTools.Rows, normalizedTools));
             if (same && !forceWrite)
             {
                 return new UsageSyncFolderWriteResult(heartbeatChanged ? own! with { HeartbeatAtMs = ReadHeartbeat(normalizedId) } : own!, false, heartbeatChanged ? ReadLocked() : before);
@@ -573,9 +596,11 @@ public sealed class UsageSyncFolder
                 normalizedRows,
                 normalizedQuota,
                 normalizedPeaks);
-            // Daily rows always have their own size budget. The revision binds quota to the exact
-            // publication; a separately synced older quota must never be attached to new usage.
-            var daily = local with { Quota = null, QuotaSeparate = normalizedQuota is not null };
+            // 日报、配额、工具统计分别限制大小，按同一设备、版本和时间匹配。
+            var daily = local with
+            {
+                Quota = null, QuotaSeparate = normalizedQuota is not null, ToolsSeparate = publishTools
+            };
             if (!Fits(daily))
             {
                 return new UsageSyncFolderWriteResult(
@@ -586,19 +611,17 @@ public sealed class UsageSyncFolder
             }
 
             var quotaPath = QuotaPath(normalizedId);
-            // Publish sidecar first; mismatch is explicitly unavailable until both files arrive.
-            // When a quota cannot fit, publish the daily rows and suppress the mismatching sidecar.
+            var toolsPath = ToolsPath(normalizedId);
+            var sidecar = local with { Rows = [], Peaks = null, Quota = null };
+            // 先写辅助文件。云盘到达顺序不一致时，读取端仅忽略不匹配的那一份。
             _oversizedQuota = null;
-            if (normalizedQuota is not null)
-            {
-                try
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(quotaPath)!);
-                    var sidecar = local with { Rows = [], Peaks = null };
-                    if (!TryWriteSnapshot(sidecar, quotaPath, cache: _quotaFiles)) _oversizedQuota = (local.Revision, normalizedQuota);
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { }
-            }
+            _oversizedTools = null;
+            if (normalizedQuota is not null &&
+                PublishSidecar(sidecar with { Quota = normalizedQuota }, quotaPath, _quotaFiles) == SidecarWrite.TooLarge)
+                _oversizedQuota = (local.Revision, normalizedQuota);
+            if (normalizedTools is not null &&
+                PublishSidecar(sidecar with { ToolCalls = normalizedTools }, toolsPath, _toolFiles) == SidecarWrite.TooLarge)
+                _oversizedTools = (local.Revision, normalizedTools);
             if (!TryWriteSnapshot(daily, path)) throw new IOException("用量快照写入失败");
             if (normalizedQuota is null) TryDeleteSidecar(quotaPath);
             var read = ReadLocked();
@@ -647,6 +670,7 @@ public sealed class UsageSyncFolder
 
             // Auxiliary files are exact per-device names; do not enumerate user files.
             TryDeleteSidecar(QuotaPath(normalizedId));
+            TryDeleteSidecar(ToolsPath(normalizedId));
             TryDeleteSidecar(HeartbeatPath(normalizedId));
             return deleted;
         }
@@ -729,8 +753,9 @@ public sealed class UsageSyncFolder
             .ToArray();
         var ids = devices.Select(d => d.DeviceId).ToHashSet(StringComparer.Ordinal);
         foreach (var id in _attached.Keys.Where(k => !ids.Contains(k)).ToArray()) _attached.Remove(id);
-        var active = devices.Select(d => QuotaPath(d.DeviceId)).ToHashSet(StringComparer.Ordinal);
+        var active = devices.SelectMany(d => new[] { QuotaPath(d.DeviceId), ToolsPath(d.DeviceId) }).ToHashSet(StringComparer.Ordinal);
         foreach (var path in _quotaFiles.Keys.Where(k => !active.Contains(k)).ToArray()) _quotaFiles.Remove(path);
+        foreach (var path in _toolFiles.Keys.Where(k => !active.Contains(k)).ToArray()) _toolFiles.Remove(path);
         return new UsageSyncReadResult(devices, warnings, files.Length) { ReusedFiles = reused };
     }
 
@@ -748,11 +773,29 @@ public sealed class UsageSyncFolder
     }
 
     private string QuotaPath(string id) => Path.Combine(RootPath, "quota", $"device-{id}.json");
+    private string ToolsPath(string id) => Path.Combine(RootPath, "tools", $"device-{id}.json");
     private string HeartbeatPath(string id) => Path.Combine(RootPath, "heartbeats", $"device-{id}.json");
+
+    // 只有文件超限才跳过同一内容的自动重试。写入暂时失败时下一次同步重试。
+    private enum SidecarWrite { Written, TooLarge, Unavailable }
+
+    private SidecarWrite PublishSidecar(UsageSyncSnapshot value, string path, Dictionary<string, CachedFile> cache)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            return TryWriteSnapshot(value, path, cache) ? SidecarWrite.Written : SidecarWrite.TooLarge;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return SidecarWrite.Unavailable;
+        }
+    }
 
     private void TryDeleteSidecar(string path)
     {
         _quotaFiles.Remove(path);
+        _toolFiles.Remove(path);
         try { File.Delete(path); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { }
     }
@@ -793,23 +836,44 @@ public sealed class UsageSyncFolder
 
     private UsageSyncSnapshot AttachSidecars(UsageSyncSnapshot snapshot, List<string> warnings)
     {
-        var heartbeat = ReadHeartbeat(snapshot.DeviceId);
-        if (!snapshot.QuotaSeparate)
-            return snapshot with { HeartbeatAtMs = heartbeat, QuotaUpdatedAtMs = snapshot.Quota is null ? null : snapshot.UpdatedAtMs };
-        var path = QuotaPath(snapshot.DeviceId);
+        var id = snapshot.DeviceId;
+        var quota = snapshot.Quota;
+        if (snapshot.QuotaSeparate)
+        {
+            quota = ReadSidecar(snapshot, QuotaPath(id), _quotaFiles)?.Quota;
+            if (quota is null) warnings.Add($"{snapshot.DeviceName}：配额快照未同步、超限或不可用；用量日报仍参与统计。");
+        }
+
+        IReadOnlyList<DailyToolUsage>? tools = null;
+        if (snapshot.ToolsSeparate)
+        {
+            tools = ReadSidecar(snapshot, ToolsPath(id), _toolFiles)?.ToolCalls;
+            if (tools is null) warnings.Add($"{snapshot.DeviceName} 的工具调用快照未同步、超限或不可用。用量日报仍参与统计。");
+        }
+        return snapshot with
+        {
+            Quota = quota, QuotaUpdatedAtMs = quota is null ? null : snapshot.UpdatedAtMs,
+            HeartbeatAtMs = ReadHeartbeat(id), ToolCalls = tools
+        };
+    }
+
+    private UsageSyncSnapshot? ReadSidecar(UsageSyncSnapshot daily, string path, Dictionary<string, CachedFile> cache)
+    {
         try
         {
-            _quotaFiles.TryGetValue(path,out var prior);
-            var sidecar = LoadFile(path,prior,out var entry,out _);
-            if (entry is not null && (ReferenceEquals(prior,entry) || _quotaFiles.Values.Sum(c => c.Stamp.Size) + entry.Stamp.Size <= MaxCachedBytes))
-                _quotaFiles[path] = entry;
-            if (sidecar is not null && sidecar.DeviceId == snapshot.DeviceId && sidecar.Revision == snapshot.Revision &&
-                sidecar.UpdatedAtMs == snapshot.UpdatedAtMs && sidecar.Quota is not null)
-                return snapshot with { Quota = sidecar.Quota, HeartbeatAtMs = heartbeat, QuotaUpdatedAtMs = sidecar.UpdatedAtMs };
+            cache.TryGetValue(path, out var prior);
+            var sidecar = LoadFile(path, prior, out var entry, out _);
+            if (entry is not null && !ReferenceEquals(entry, prior))
+            {
+                cache.Remove(path);
+                if (cache.Count < MaxCachedFiles && cache.Values.Sum(c => c.Stamp.Size) + entry.Stamp.Size <= MaxCachedBytes)
+                    cache[path] = entry;
+            }
+            if (sidecar is not null && sidecar.DeviceId == daily.DeviceId && sidecar.Revision == daily.Revision
+                && sidecar.UpdatedAtMs == daily.UpdatedAtMs) return sidecar;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException) { }
-        warnings.Add($"{snapshot.DeviceName}：配额快照未同步、超限或不可用；用量日报仍参与统计。");
-        return snapshot with { Quota = null, HeartbeatAtMs = heartbeat, QuotaUpdatedAtMs = null };
+        return null;
     }
 
     private UsageSyncSnapshot? LoadFile(string path, CachedFile? prior, out CachedFile? entry, out string? problem)
@@ -876,7 +940,11 @@ public sealed class UsageSyncFolder
             Math.Clamp(snapshot.TimezoneOffsetMinutes, -14 * 60, 14 * 60),
             NormalizeRows(snapshot.Rows),
             UsageSyncQuotaData.Normalize(snapshot.Quota),
-            HistoryPeakSpeedData.Normalize(snapshot.Peaks)) { QuotaSeparate = snapshot.QuotaSeparate };
+            HistoryPeakSpeedData.Normalize(snapshot.Peaks))
+        {
+            QuotaSeparate = snapshot.QuotaSeparate, ToolsSeparate = snapshot.ToolsSeparate,
+            ToolCalls = ToolUsage.Normalize(snapshot.ToolCalls)
+        };
         if (FileStamp.Read(stream) != stamp)
         {
             problem = "文件正在更新，请稍后重试";
@@ -1010,6 +1078,9 @@ public sealed class UsageSyncFolder
 
     private static bool PeaksEqual(
         IReadOnlyList<HistoryPeakSpeedSample>? left, IReadOnlyList<HistoryPeakSpeedSample>? right) =>
+        ReferenceEquals(left, right) || left is not null && right is not null && left.SequenceEqual(right);
+
+    private static bool ToolsEqual(IReadOnlyList<DailyToolUsage>? left, IReadOnlyList<DailyToolUsage>? right) =>
         ReferenceEquals(left, right) || left is not null && right is not null && left.SequenceEqual(right);
 
     private static bool QuotasEqual(UsageSyncQuota? left, UsageSyncQuota? right)

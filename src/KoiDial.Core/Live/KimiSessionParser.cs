@@ -39,6 +39,7 @@ internal sealed class KimiSessionParser : ILiveSessionParser
         _project = ReadStateProject();
     }
 
+    public ToolCallCollector? Tools { get; set; }
     public long MalformedLines { get; private set; }
     public bool UpsertsResponses => true;
 
@@ -200,6 +201,7 @@ internal sealed class KimiSessionParser : ILiveSessionParser
                     SetPhase(LiveAgentPhase.Generating, time, _requestStart);
                     return;
                 case "tool.call":
+                    Tools?.Call(ev, time, _isSubagent);
                     SetPhase(LiveAgentPhase.Tools, time, null);
                     return;
                 case "tool.result":
@@ -233,6 +235,7 @@ internal sealed class KimiSessionParser : ILiveSessionParser
                 SetPhase(LiveAgentPhase.Generating, time, time);
                 break;
             case "tool.call":
+                Tools?.Call(root, time, _isSubagent);
                 SetPhase(LiveAgentPhase.Tools, time, null);
                 break;
             case "tool.result":
@@ -278,6 +281,9 @@ internal sealed class KimiSessionParser : ILiveSessionParser
                 return;
             }
 
+            if (LiveJson.TryArray(message, "toolCalls", out var calls))
+                foreach (var call in calls.EnumerateArray())
+                    if (call.ValueKind == JsonValueKind.Object) Tools?.Call(call, time, _isSubagent);
             Complete(wrapper, "assistant", message, time, emit, messageId,
                 meta, HasToolCalls(message));
             return;

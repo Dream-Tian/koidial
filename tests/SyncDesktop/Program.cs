@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using KoiDial;
 using KoiDial.History;
 using KoiDial.Settings;
@@ -55,6 +56,7 @@ internal static class Program
         main.ApplyUpdatedHistory(snapshot, false);
         var settings = new SettingsWindow(main);
         CheckQuotaPage(main, settings);
+        CheckAttributionDialog(main);
         settings.ShowTab("Filter");
         Check(main.ModelsForToday().Count == 2, "远端独有模型");
         Check(Text(main, "MiniTokensText") == "300", "未筛选");
@@ -72,11 +74,35 @@ internal static class Program
         Check(Text(main, "MiniTokensText") == "300", "清空");
         Console.WriteLine("全部设备、模型全选、远端单选和清空通过");
 
+        // 使用只有调用、没有 token 的本机日志，确保不会改变下面的同步汇总。
+        var project = Directory.CreateDirectory(Path.Combine(home, ".workbuddy", "projects", "demo")).FullName;
+        string Call(string id, string name, object args) => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            type = "function_call", timestamp = now, callId = id, id, name, arguments = args
+        });
+        File.WriteAllLines(Path.Combine(project, "tools.jsonl"), [
+            Call("a", "mcp__github__search", new {}), Call("b", "Skill", new { skill = "pdf" }),
+            Call("c", "Agent", new { subagent_type = "Explore" }), Call("d", "Bash", new {}),
+            Call("e", "Read", new { file_path = "/skills/documents/SKILL.md" })
+        ]);
+        var children = Directory.CreateDirectory(Path.Combine(project, "tools", "subagents")).FullName;
+        File.WriteAllLines(Path.Combine(children, "child.jsonl"), [Call("f", "mcp__github__search", new {})]);
+        App.Settings = App.Settings with { ExplicitlyEnabledLiveSources = ["workbuddy"] };
         var history = new HistoryWindow();
         history.Show();
         WaitFor(() => Find<Button>(history, "RefreshHistoryButton").IsEnabled);
         state = App.UsageSyncState!;
         Check(Text(history, "OutputValueText") == "82", "默认 7 天");
+        CheckToolHistory(history, remoteId);
+        other.PublishAndRead(remoteId, "Windows", [remote, yesterday], 0, now + 1, toolCalls:
+        [
+            new(day, "workbuddy", ToolCallKind.Mcp, "github.search", 4, 2),
+            new(day.AddDays(-1), "codex", ToolCallKind.Skill, "build", 3, 1)
+        ]);
+        Click(history, "RefreshHistoryButton");
+        WaitFor(() => Find<Button>(history, "RefreshHistoryButton").IsEnabled);
+        state = App.UsageSyncState!;
+        CheckSyncedTools(history, remoteId, state.LocalDeviceId);
         Directory.Move(folder, folder + ".offline");
         Click(history, "RangeTodayButton");
         Check(Text(history, "OutputValueText") == "40", "今天");
@@ -98,6 +124,7 @@ internal static class Program
         WaitFor(() => Find<Button>(history, "RefreshHistoryButton").IsEnabled);
         Check(App.UsageSyncState is { Succeeded: false } && Text(history, "OutputValueText") == "20",
             "手动刷新重新检查离线目录，保留最新选择");
+        Check(Text(history, "ToolTableCountText") == "6", "离线时工具调用只计本机");
         main.RefreshSyncedUsage();
         Check(Text(main, "MiniTokensText") == "100" && Find<TextBlock>(main, "MiniSyncWarning").IsVisible, "离线回退");
         Capture(main, "offline", 560, 360);
@@ -161,6 +188,102 @@ internal static class Program
         App.HistoryReader.Dispose();
     }
 
+    private static void CheckToolHistory(HistoryWindow history, string remoteId)
+    {
+        Click(history, "ToolTableTab");
+        var panel = Find<StackPanel>(history, "BreakdownRowsPanel");
+        Check(Text(history, "ToolTableCountText") == "6" && panel.Children.Count == 5
+            && Text(history, "BreakdownHint").Contains("已统计 1/2 台")
+            && Text(history, "BreakdownHint").Contains("子代理发起 1 次"), "旧版设备缺少工具统计，仍显示本机调用");
+        SaveFrame(history, "tool-history");
+        CheckChartTooltip(history);
+        Click(history, "ToolMcp");
+        Check(panel.Children.Count == 1 && panel.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text == "github.search"),
+            "MCP 筛选");
+        Click(history, "ToolSkill");
+        Check(panel.Children.Count == 1 && panel.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text == "pdf"),
+            "显式技能调用与读取说明分开");
+        Click(history, "ToolAll");
+        Click(history, "RangeYesterdayButton");
+        Check(panel.Children.Count == 0, "日期筛选");
+        Click(history, "Range7Button");
+        Select(history, "SourceBox", "codex");
+        Check(panel.Children.Count == 0, "工具调用来源筛选");
+        Select(history, "SourceBox", "all");
+        Select(history, "DeviceBox", remoteId);
+        Check(Text(history, "ToolTableCountText") == "—" && panel.Children.Count == 0
+            && Text(history, "BreakdownEmptyText").Contains("尚未提供")
+            && !Find<Button>(history, "ExportButton").IsEnabled, "旧版设备不显示或导出本机调用");
+        Select(history, "DeviceBox", UsageSyncRows.AllDevices);
+        Click(history, "SourceTableTab");
+        Check(Find<Grid>(history, "UsageHeader").IsVisible && !Find<StackPanel>(history, "ToolHeader").IsVisible,
+            "切回用量明细");
+        Console.WriteLine("工具调用、技能、子代理、日期和设备筛选通过");
+    }
+
+    private static void CheckSyncedTools(HistoryWindow history, string remoteId, string localId)
+    {
+        Click(history, "ToolTableTab");
+        var panel = Find<StackPanel>(history, "BreakdownRowsPanel");
+        Check(Text(history, "ToolTableCountText") == "13" && panel.Children.Count == 6
+            && Text(history, "BreakdownHint").Contains("已统计 2/2 台")
+            && Text(history, "BreakdownHint").Contains("子代理发起 4 次"), "本机和远端均计一次");
+        SaveFrame(history, "tool-history-synced");
+        Click(history, "ToolMcp");
+        Check(panel.Children.Count == 1 && panel.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text == "6"),
+            "不同设备的同名 MCP 按来源合并");
+        Select(history, "DeviceBox", remoteId);
+        Check(Text(history, "ToolTableCountText") == "7" && Text(history, "BreakdownHint").Contains("子代理发起 2 次")
+            && Find<Button>(history, "ExportButton").IsEnabled, "单台远端设备筛选和导出");
+        Click(history, "ToolAll");
+        Select(history, "SourceBox", "codex");
+        Check(Text(history, "ToolTableCountText") == "3", "远端来源筛选");
+        Click(history, "RangeTodayButton");
+        Check(Text(history, "ToolTableCountText") == "0", "远端日期筛选与旧版缺失区分");
+        Select(history, "SourceBox", "all");
+        Select(history, "DeviceBox", localId);
+        Check(Text(history, "ToolTableCountText") == "6", "单台本机筛选");
+        Select(history, "DeviceBox", UsageSyncRows.AllDevices);
+        Click(history, "Range7Button");
+        Click(history, "SourceTableTab");
+        Console.WriteLine("工具调用跨设备合并、单设备、来源与日期筛选通过");
+    }
+
+    private static void CheckChartTooltip(HistoryWindow history)
+    {
+        var plot = Find<Canvas>(history, "HistoryChartCanvas");
+        var layer = Find<Canvas>(history, "ChartTooltipLayer");
+        void HoverToday(string frame, string detail)
+        {
+            history.UpdateLayout();
+            var local = new Point(plot.Bounds.Width - 50, plot.Bounds.Height / 2);
+            var pointer = plot.TranslatePoint(local, history)!.Value;
+            history.MouseMove(pointer);
+            SaveFrame(history, frame);
+            var card = layer.Children.OfType<Border>().Single();
+            var texts = card.GetVisualDescendants().OfType<TextBlock>().ToArray();
+            Check(texts.Any(t => t.Text == "费用（API 等值）") && texts.Any(t => t.Text == detail),
+                "悬浮卡片包含费用和详细统计");
+            Check(!layer.IsHitTestVisible && card.Bounds.X >= 0 && card.Bounds.Right < pointer.X
+                && card.Bounds.Y >= 0 && card.Bounds.Bottom <= history.ClientSize.Height
+                && card.Bounds.Height >= card.DesiredSize.Height, "悬浮卡片完整显示在窗口内并避开指针");
+            Check(texts.All(t => t.TranslatePoint(default, card) is { } p && p.Y >= 0
+                && p.Y + t.Bounds.Height <= card.Bounds.Height), "悬浮卡片的文字行未裁切");
+            history.MouseMove(new Point(12, 12));
+            Dispatcher.UIThread.RunJobs();
+            Check(layer.Children.Count == 0, "移出图表后清除提示");
+        }
+
+        HoverToday("tools-hover-output", "模型输出占比");
+        Click(history, "ChartCostButton");
+        HoverToday("tools-hover-cost", "各来源费用");
+        history.Height = 710;
+        HoverToday("tools-hover-tall", "各来源费用");
+        history.Height = history.MinHeight;
+        Click(history, "ChartOutputButton");
+        Console.WriteLine("工具调用页的输出、费用悬浮卡片和窗口缩放通过");
+    }
+
     private static void CheckQuotaPage(MainWindow main, SettingsWindow settings)
     {
         main.ShowPage("Quota");
@@ -204,6 +327,59 @@ internal static class Program
         App.Settings = original;
         main.ShowPage("Now");
         Console.WriteLine("实际配额页：多供应商、过期边界、正常刷新、空态和设置入口通过");
+    }
+
+    private static void CheckAttributionDialog(MainWindow main)
+    {
+        var clock = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string key = new('a',64);
+        var original = App.Settings;
+        App.Settings = original with { CodexLiveEnabled = true };
+        long seconds = clock / 1000;
+        var chat = new ChatGptQuotaSnapshot("fixture","plus",true,new(35,18000,seconds+3600),null) { AccountKey = key };
+        typeof(MainWindow).GetMethod("RenderQuotaPage",BindingFlags.Instance|BindingFlags.NonPublic)!
+            .Invoke(main,[chat,Array.Empty<ZaiStartPlanQuotaSnapshot>(),Array.Empty<CodingPlanResult>(),seconds]);
+        Check(Find<StackPanel>(main,"QuotaList").Children.OfType<Button>().Any(b=>Equals(b.Content,"确认旧用量归属")),"配额页入口可见");
+        App.Settings = original;
+        var type = typeof(MainWindow).GetNestedType("ConfirmationRange",BindingFlags.NonPublic)!;
+        var list = (System.Collections.IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(type))!;
+        list.Add(Activator.CreateInstance(type,clock-3600000,clock,"当前 5 小时"));
+        var build = typeof(MainWindow).GetMethod("BuildAttributionDialog",BindingFlags.NonPublic|BindingFlags.Instance)!;
+        var owner = new Window { Width = 400,Height = 300 };
+        owner.Show();
+        Window Open() => (Window)build.Invoke(main,[key,clock,list,null])!;
+        T Control<T>(Window w,string name) where T : Control => w.GetVisualDescendants().OfType<T>().Single(x=>x.Name==name);
+        var w = Open();
+        var task=w.ShowDialog<object?>(owner);
+        Dispatcher.UIThread.RunJobs();
+        var choice=Control<ComboBox>(w,"AttributionRange");
+        var consent=Control<CheckBox>(w,"AttributionConsent");
+        var confirm=Control<Button>(w,"AttributionConfirm");
+        Check(!confirm.IsEnabled,"默认没有授权");
+        choice.SelectedIndex=0;
+        Check(!confirm.IsEnabled,"选择时间段不能自动授权");
+        consent.IsChecked=true;
+        Check(confirm.IsEnabled,"勾选同账号确认后才可保存");
+        choice.SelectedIndex=1;
+        Check(consent.IsChecked!=true && !confirm.IsEnabled,"更改范围需要重新确认");
+        Control<TextBox>(w,"AttributionFrom").Text="invalid";
+        consent.IsChecked=true;
+        Check(!confirm.IsEnabled,"无效自选范围不可提交");
+        choice.SelectedIndex=0;
+        consent.IsChecked=true;
+        confirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        WaitFor(()=>task.IsCompleted);
+        var result=task.GetAwaiter().GetResult();
+        Check(result is not null && (long)result.GetType().GetProperty("FromMs")!.GetValue(result)! == clock-3600000L,
+            "最终仅返回用户选定时间段");
+        w=Open();
+        var cancel=w.ShowDialog<object?>(owner);
+        Dispatcher.UIThread.RunJobs();
+        Control<Button>(w,"AttributionCancel").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        WaitFor(()=>cancel.IsCompleted);
+        Check(cancel.GetAwaiter().GetResult() is null,"取消不产生归属操作");
+        owner.Close();
+        Console.WriteLine("历史归属弹窗选择范围、二次确认、校验和取消通过");
     }
 
     private static void CheckAccountEditor()

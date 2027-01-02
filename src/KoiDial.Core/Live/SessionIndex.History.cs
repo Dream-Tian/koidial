@@ -9,7 +9,7 @@ internal sealed partial class SessionIndex
     // 同一连接已提交的日报不需要每次刷新都从 SQLite 反序列化。外部写入、回滚和清空会重新载入元数据。
     private DailyUsageSnapshot? _snapshot;
     internal DailyUsageSnapshot Snapshot =>
-        _snapshot ??= JsonSerializer.Deserialize<DailyUsageSnapshot>(Get("snapshot")!)!;
+        _snapshot ??= JsonSerializer.Deserialize<DailyUsageSnapshot>(Get("snapshot")!)! with { IndexedToolCalls = ReadDailyTools() };
 
     internal void ClearHistory()
     {
@@ -22,6 +22,7 @@ internal sealed partial class SessionIndex
             DELETE FROM matched;
             DELETE FROM daily;
             DELETE FROM daily_peaks;
+            DELETE FROM daily_tools;
             """);
         Set("legacy_files", "[]");
         Set("imported_at", "0");
@@ -46,6 +47,7 @@ internal sealed partial class SessionIndex
                 DELETE FROM events WHERE day<$0;
                 DELETE FROM daily WHERE day<$0;
                 DELETE FROM daily_peaks WHERE day<$0;
+                DELETE FROM daily_tools WHERE day<$0;
                 DELETE FROM dirty WHERE day<$0;
                 DELETE FROM matched WHERE day<$0;
                 DELETE FROM legacy WHERE day<$0;
@@ -84,6 +86,7 @@ internal sealed partial class SessionIndex
             var current = DailyUsageAggregator.Aggregate(responses, prices);
             if (DailyUsageTime.TryParseDay(day, out var date))
             {
+                SummarizeTools(day, date);
                 var peaks = HistoryPeakSpeedReader.ComputeDaily(responses, date, date);
                 if (peaks.Count == 0) Execute("DELETE FROM daily_peaks WHERE day=$0", day);
                 else Execute("INSERT OR REPLACE INTO daily_peaks VALUES($0,$1)", day, JsonSerializer.Serialize(peaks));
@@ -109,10 +112,39 @@ internal sealed partial class SessionIndex
         Execute("DELETE FROM dirty");
         var rows = Strings("SELECT rows_json FROM daily ORDER BY day")
             .SelectMany(json => JsonSerializer.Deserialize<DailyUsageRow[]>(json)!).ToArray();
-        var snapshot = new DailyUsageSnapshot(DailyUsageStore.SchemaVersion, now, retention, rows, files);
+        var snapshot = new DailyUsageSnapshot(DailyUsageStore.SchemaVersion, now, retention, rows, files)
+            { IndexedToolCalls = ReadDailyTools() };
         Set("snapshot", JsonSerializer.Serialize(snapshot));
         _snapshot = snapshot;
         return new DailyUsageRefreshResult(true, candidates, malformed, snapshot);
+    }
+
+    private IReadOnlyList<DailyToolUsage> ReadDailyTools() =>
+        Strings("SELECT rows_json FROM daily_tools ORDER BY day")
+            .SelectMany(json => JsonSerializer.Deserialize<DailyToolUsage[]>(json)!).ToArray();
+
+    private void SummarizeTools(string day, DateOnly date)
+    {
+        // 请求和完成事件共用调用 ID。归档、复制的文件沿用与模型请求相同的首次入库规则。
+        var counts = new List<(ToolData Tool, long Calls)>();
+        using (var command = Command("""
+            SELECT e.data, count(*) FROM events e WHERE e.kind=3 AND e.day=$0 AND NOT EXISTS
+                (SELECT 1 FROM events other WHERE other.kind=3 AND other.id=e.id AND other.rowid<e.rowid)
+            GROUP BY e.data
+            """, day))
+        using (var reader = command.ExecuteReader())
+            while (reader.Read())
+                counts.Add((JsonSerializer.Deserialize<ToolData>(reader.GetString(0))!, reader.GetInt64(1)));
+
+        if (counts.Count == 0)
+        {
+            Execute("DELETE FROM daily_tools WHERE day=$0", day);
+            return;
+        }
+        var rows = counts.GroupBy(c => (c.Tool.SourceId, c.Tool.Kind, c.Tool.Name))
+            .Select(g => new DailyToolUsage(date, g.Key.SourceId, g.Key.Kind, g.Key.Name,
+                g.Sum(c => c.Calls), g.Where(c => c.Tool.IsSubagent).Sum(c => c.Calls)));
+        Execute("INSERT OR REPLACE INTO daily_tools VALUES($0,$1)", day, JsonSerializer.Serialize(rows));
     }
 
     internal IReadOnlyList<HistoryPeakSpeedSample> ReadDailyPeakSamples() =>

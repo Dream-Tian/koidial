@@ -102,6 +102,7 @@ internal sealed class LogFileReader
             LiveSources.CommandCode => new CommandCodeSessionParser(file.Path, writer.Claim),
             _ => throw new NotSupportedException(file.SourceId)
         };
+        var tools = parser.Tools = new ToolCallCollector(file.Path, writer.AddToolCall);
         if (previous?.Parser is { } saved) parser.RestoreState(saved);
         var quota = parser is CodexSessionParser codex ? new CodexQuotaLineScanner(codex) : null;
         var observations = new List<LiveQuotaObservation>();
@@ -113,6 +114,7 @@ internal sealed class LogFileReader
         {
             ct.ThrowIfCancellationRequested();
             number++;
+            tools.BeginLine(number);
             parser.ApplyLine(line, emit);
             quota?.Apply(line, observations);
             foreach (var item in observations) writer.AddObservation(item);

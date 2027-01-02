@@ -36,6 +36,7 @@ internal sealed class GrokSessionParser : ILiveSessionParser
         LoadMetadata();
     }
 
+    public ToolCallCollector? Tools { get; set; }
     public long MalformedLines { get; private set; }
     public bool UpsertsResponses => true;
 
@@ -192,6 +193,8 @@ internal sealed class GrokSessionParser : ILiveSessionParser
                 SetPhase(LiveAgentPhase.Idle, time, null);
                 break;
             case "tool_call":
+                Tools?.Call(update, time, _isSubagent);
+                goto case "tool_call_update";
             case "tool_call_update":
                 var status = LiveJson.String(update, "status");
                 if (status is "completed" or "failed")

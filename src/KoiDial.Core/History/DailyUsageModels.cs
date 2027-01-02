@@ -55,6 +55,13 @@ public sealed record DailyUsageSnapshot(
     [property: JsonPropertyName("rows")] IReadOnlyList<DailyUsageRow> Rows,
     [property: JsonPropertyName("files")] IReadOnlyList<HistoryFileCursor> Files)
 {
+    /// <summary>本机 SQLite 提供每日工具汇总。兼容 JSON 无此字段，未读取索引时不能把缺失当成清空。</summary>
+    [JsonIgnore]
+    public IReadOnlyList<DailyToolUsage>? IndexedToolCalls { get; init; }
+
+    [JsonIgnore]
+    public IReadOnlyList<DailyToolUsage> ToolCalls => IndexedToolCalls ?? [];
+
     public static DailyUsageSnapshot Empty(int retentionDays = 0, long updatedAtMs = 0) => new(
         DailyUsageStore.SchemaVersion,
         updatedAtMs,

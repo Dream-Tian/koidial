@@ -36,6 +36,7 @@ internal sealed class WorkBuddySessionParser : ILiveSessionParser
         _isSubagent = _pathIsSubagent;
     }
 
+    public ToolCallCollector? Tools { get; set; }
     public long MalformedLines { get; private set; }
     public bool UpsertsResponses => true;
     public Action<JsonElement>? OnUsage { get; init; }
@@ -191,6 +192,7 @@ internal sealed class WorkBuddySessionParser : ILiveSessionParser
         var partialAborted = provider.ValueKind == JsonValueKind.Object
             && provider.TryGetProperty("isPartialAborted", out var aborted) && aborted.ValueKind == JsonValueKind.True;
         if (partialAborted) return;
+        if (type == "function_call") Tools?.Call(root, ts, _isSubagent);
 
         var messageId = provider.ValueKind == JsonValueKind.Object ? LiveJson.String(provider, "messageId") : null;
         var fallbackId = LiveJson.String(root, "id");

@@ -341,7 +341,7 @@
                 <Grid ColumnDefinitions="*,Auto">
                   <StackPanel Spacing="1">
                     <TextBlock Text="启用多设备同步" Foreground="{DynamicResource AppTextBrush}" />
-                    <TextBlock Classes="muted" TextWrapping="Wrap" Text="各台设备选择同一个云盘文件夹，自动合并每日用量和同账号的配额计数。不会同步对话、日志正文或本机路径。" />
+                    <TextBlock Classes="muted" TextWrapping="Wrap" Text="各台设备选择同一个云盘文件夹，合并每日用量、工具名称和调用次数、同账号配额。不同步对话、工具参数、结果或本机路径。" />
                   </StackPanel>
                   <CheckBox x:Name="SyncEnabledBox" Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center"
                             Click="SyncEnabledBox_Click" />

@@ -31,7 +31,7 @@ public partial class SettingsWindow : Window
     private bool _loading = true;
     private string? _pendingRemoveDeviceId;
     private bool _syncBusy;
-    private (string Id, string Name, long Updated, int Rows, string? Age)[] _displayedDevices = [];
+    private (string Id, string Name, long Updated, int Rows, long? Calls, string? Age)[] _displayedDevices = [];
     private int _displayedFiles = -1;
     private SyncCondition? _displayedCondition;
     private UpdateManifest? _availableUpdate;
@@ -1346,7 +1346,7 @@ public partial class SettingsWindow : Window
         }
         DeviceListGroup.IsVisible = true;
         var devices = state.Devices.Select(d => (d.DeviceId, d.DeviceName, d.UpdatedAtMs, d.Rows.Count,
-            d.DeviceId == state.LocalDeviceId ? null : SyncStatus.AgeNote(d, now))).ToArray();
+            d.ToolCalls?.Sum(row => row.Calls), d.DeviceId == state.LocalDeviceId ? null : SyncStatus.AgeNote(d, now))).ToArray();
         if (_displayedCondition == status.Condition && _displayedFiles == state.ScannedFiles
             && _displayedDevices.SequenceEqual(devices)) return;
         _displayedFiles = state.ScannedFiles;
@@ -1416,9 +1416,10 @@ public partial class SettingsWindow : Window
             left.Children.Add(title);
             var ageNote = isLocal ? null : SyncStatus.AgeNote(device, now);
             var updated = device.UpdatedAtMs > 0 ? SyncStatus.Time(device.UpdatedAtMs) : "时间未知";
+            var tools = device.ToolCalls is { } calls ? $"工具调用 {calls.Sum(r => r.Calls):N0} 次" : "暂无工具统计";
             left.Children.Add(new TextBlock
             {
-                Text = $"{device.Rows.Count:N0} 条日汇总 · {updated}" + (ageNote is null ? "" : $" · {ageNote}"),
+                Text = $"{device.Rows.Count:N0} 条日汇总 · {tools} · {updated}" + (ageNote is null ? "" : $" · {ageNote}"),
                 FontSize = 10,
                 TextWrapping = TextWrapping.Wrap,
                 Foreground = Brush(ageNote is null ? "AppMutedBrush" : "AppOrangeBrush")

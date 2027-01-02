@@ -32,6 +32,7 @@ internal sealed class PiFamilySessionParser : ILiveSessionParser
         _isSubagent = omp ? IsOmpSubagentPath(agentId) : IsPiSubagentPath(agentId);
     }
 
+    public ToolCallCollector? Tools { get; set; }
     public long MalformedLines { get; private set; }
     public bool UpsertsResponses => true;
 
@@ -225,6 +226,7 @@ internal sealed class PiFamilySessionParser : ILiveSessionParser
 
     private void ApplyAssistant(JsonElement message, string id, long time, Action<LiveResponse> emit)
     {
+        Tools?.Blocks(message, time, _isSubagent, id);
         // omp 的统计和自己的 guard 一致：model / provider / api 都是字符串、usage 是对象，才计入。
         if (!(message.TryGetProperty("model", out var modelValue) && modelValue.ValueKind == JsonValueKind.String)
             || !(message.TryGetProperty("provider", out var providerValue) && providerValue.ValueKind == JsonValueKind.String)

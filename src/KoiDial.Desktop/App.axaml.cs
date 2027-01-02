@@ -600,7 +600,7 @@ public partial class App : Application
                 0,
                 localSnapshot.UpdatedAtMs,
                 offset,
-                localSnapshot.Rows);
+                localSnapshot.Rows) { ToolCalls = localSnapshot.IndexedToolCalls };
             var peaks = await CaptureUsageSyncPeaksAsync(localSnapshot).ConfigureAwait(false);
             if (peaks is not null) localView = localView with { Peaks = peaks };
             var folder = settings.NormalizedUsageSyncFolder;
@@ -631,14 +631,20 @@ public partial class App : Application
                 var result = await Task.Run(() =>
                 {
                     if (recheck) syncFolder.InvalidateCache();
-                    return syncFolder.PublishAndRead(localId, localName, snapshot.Rows, offset, nowMs, forceWrite, quota, peaks);
+                    return syncFolder.PublishAndRead(localId, localName, snapshot.Rows, offset, nowMs, forceWrite,
+                        quota, peaks, snapshot.IndexedToolCalls);
                 }).ConfigureAwait(false);
                 if (result.PublishError is { } error) throw new InvalidDataException(error);
                 var devices = result.Read.Devices.ToList();
-                if (!devices.Any(device => device.DeviceId == localId))
+                var localIndex = devices.FindIndex(device => device.DeviceId == localId);
+                if (localIndex < 0)
                 {
+                    localIndex = devices.Count;
                     devices.Add(result.Local);
                 }
+                // 本机永远只算一份。即使工具快照暂时未能发布，也使用最新的本机统计。
+                if (snapshot.IndexedToolCalls is { } tools)
+                    devices[localIndex] = devices[localIndex] with { ToolCalls = tools };
 
                 var completed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 var state = new UsageSyncViewState(

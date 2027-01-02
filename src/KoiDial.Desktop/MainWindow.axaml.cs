@@ -871,6 +871,7 @@ public partial class MainWindow : Window
             QuotaList.Children.Add(new TextBlock { Text = chatQuota.PlanName is { Length: > 0 } plan ? $"ChatGPT · {plan}" : "ChatGPT",
                 FontSize = 11, Foreground = Brush("AppTextBrush"), Margin = new Thickness(0, 0, 0, 2) });
             foreach (var w in windows) AddChatGptWindowRow(ShortWindowLabel(w.WindowSeconds), w, FindChatGptEstimate(w));
+            AddHistoryAttributionAction(chatQuota, now);
             QuotaList.Children.Add(new TextBlock { Text = BuildQuotaEstimateNote() + (_lastChatGptCheckedAt is { } checkedAt ? $"；更新 {FormatQuotaCheckTime(checkedAt)}" : ""), FontSize = 10, Foreground = Brush("AppMutedBrush"),
                 Margin = new Thickness(4, 7, 4, 2), TextWrapping = TextWrapping.Wrap });
         }
@@ -974,7 +975,7 @@ public partial class MainWindow : Window
     private string BuildQuotaEstimateNote()
     {
         if (_chatGptQuotaPartialCoverage)
-            return "金额仅统计已确认账号时间段，旧记录与断档不计；官方额度百分比不受影响。";
+            return "金额仅含自动观察或手动确认的时间段；旧用量可手动确认，官方百分比不受影响。";
         if (!string.IsNullOrEmpty(_chatGptQuotaStaleHint))
         {
             return $"已合并同账号设备的 Codex 花费；{_chatGptQuotaStaleHint}";
@@ -1263,7 +1264,7 @@ public partial class MainWindow : Window
             var count = mergedDevices + 1;
             if (count > 1) estimates = estimates.Select(item => item with { DeviceCount = count }).ToArray();
             if (partialCoverage)
-                scopeHint = string.Join("；", new[] { scopeHint, "仅计入已确认账号时间段；切换/离线期间与未知历史不计。金额为已归属的下界。" }
+                scopeHint = string.Join("；", new[] { scopeHint, "仅计入自动观察及手动确认的时间段；其余未知历史不计。金额为已归属的下界。" }
                     .Where(v => !string.IsNullOrWhiteSpace(v)));
             if (App.QuotaAttribution.PersistenceWarning is { } warning)
                 scopeHint = string.Join("；", new[] { scopeHint, warning }.Where(v => !string.IsNullOrWhiteSpace(v)));

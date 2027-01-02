@@ -111,6 +111,146 @@ public sealed class CodexQuotaAttributionTests
     }
 
     [Fact]
+    public void Confirmation_is_explicit_bounded_persistent_and_revocable_without_changing_observations()
+    {
+        using var home = new LiveTestHome();
+        var path = PathFor(home);
+        var a = new CodexQuotaAttribution(path);
+        a.Observe(A, T + 120_000);
+        a.Observe(A, T + 150_000);
+        var oldFile = File.ReadAllText(path);
+        var version = a.Version;
+        Assert.False(a.Covers(A, T, T + 150_000));
+        Assert.True(a.TryConfirmHistory(A, T, T + 150_000, T + 150_000, out var error), error);
+        Assert.Equal(oldFile, File.ReadAllText(path));
+        Assert.True(a.Version > version);
+        Assert.True(a.Covers(A, T, T + 150_000));
+        Assert.False(a.Covers(B, T, T + 150_000));
+        Assert.False(a.Covers(A, T - 1, T + 150_000));
+        a.Observe(A, T + 160_000);
+        Assert.True(a.Covers(A, T, T + 160_000));
+        var loaded = new CodexQuotaAttribution(path);
+        Assert.True(loaded.Covers(A, T, T + 160_000));
+        Assert.Single(loaded.ManualRanges(A, T + 160_000));
+        loaded.Observe(A, T + 160_001);
+        Assert.True(loaded.TryRevokeHistory(A, out error), error);
+        Assert.False(loaded.Covers(A, T, T + 160_000));
+        Assert.True(loaded.Covers(A, T + 120_000, T + 160_000));
+        Assert.Empty(new CodexQuotaAttribution(path).ManualRanges(A, T + 160_001));
+    }
+
+    [Fact]
+    public void Confirmation_does_not_overwrite_another_automatically_or_manually_confirmed_account()
+    {
+        using var home = new LiveTestHome();
+        var a = new CodexQuotaAttribution(PathFor(home));
+        a.Observe(B, T + 1000);
+        a.Observe(B, T + 2000);
+        Assert.True(a.TryConfirmHistory(B,T,T+2000,T+2000,out _));
+        a.Observe(A, T + 3000);
+        a.Observe(A, T + 4000);
+        Assert.False(a.TryConfirmHistory(A,T,T+4000,T+4000,out _));
+        Assert.False(a.TryConfirmHistory(A,T,T+500,T+4000,out _)); // overlaps only B's manual interval
+        Assert.False(a.TryConfirmHistory(A,T+1200,T+1800,T+4000,out _)); // overlaps B's observed interval
+        Assert.True(a.TryConfirmHistory(A,T+2001,T+4000,T+4000,out _));
+        Assert.True(a.Covers(B,T,T+2000));
+        Assert.True(a.Covers(A,T+2001,T+4000));
+        Assert.False(a.Covers(A,T,T+4000));
+        Assert.False(a.TryRevokeHistory(B,out _)); // switched to A
+        Assert.True(a.TryRevokeHistory(A,out _));
+        Assert.True(a.Covers(B,T,T+2000));
+        Assert.False(a.Covers(A,T+2001,T+4000));
+    }
+
+    [Fact]
+    public void Confirmation_rejects_invalid_bounds_stale_or_missing_observation_and_storage_failure()
+    {
+        using var home = new LiveTestHome();
+        var path = PathFor(home);
+        var a = new CodexQuotaAttribution(path);
+        Assert.False(a.TryConfirmHistory(A,T-1000,T,T,out _));
+        a.Observe(A,T);
+        Assert.False(a.TryConfirmHistory(B,T-1000,T,T,out _));
+        Assert.False(a.TryConfirmHistory(A,T-1000,T+1,T,out _));
+        Assert.False(a.TryConfirmHistory(A,T-CodexQuotaAttribution.RetentionMs-1,T,T,out _));
+        Assert.False(a.TryConfirmHistory(A,T,T,T,out _));
+        Assert.False(a.TryConfirmHistory(A,T-1000,T,T+CodexQuotaAttribution.MaximumObservationGapMs+1,out _));
+        Directory.CreateDirectory(path+".confirmed.json");
+        Assert.False(a.TryConfirmHistory(A,T-1000,T,T,out _));
+        Assert.False(a.Covers(A,T-1000,T));
+        Directory.Delete(path+".confirmed.json");
+    }
+
+    [Fact]
+    public void Confirmation_filters_only_the_selected_official_codex_interval()
+    {
+        using var home = new LiveTestHome();
+        var a = new CodexQuotaAttribution(PathFor(home));
+        a.Observe(A,T+4000);
+        LiveResponse Row(string key, long? start, long end, string? provider = null, string source = "codex") =>
+            new LiveResponse(key,source,"fixture",null,"gpt-test",start,end,10,0,0,5,0,null,true) { ProviderId = provider };
+        var rows = new[] {Row("yes",T,T+2000,"openai"),Row("unknown",null,T+3000),Row("cross",T-1,T+1000),
+            Row("future",T+3000,T+4001),Row("other-provider",T,T+1000,"zai"),Row("other-source",T,T+1000,null,"dsh")};
+        var windows = new[] {new LiveQuotaObservation("codex",1,20,T+60_000,T+3000,"plus")};
+        var history = new HistoryReadResult(rows,windows,0,0,[]);
+        Assert.Empty(a.Filter(A,history,T+4000).Responses);
+        Assert.True(a.TryConfirmHistory(A,T,T+4000,T+4000,out _));
+        var result = a.Filter(A,history,T+4000);
+        Assert.Equal(new[]{"yes","unknown"},result.Responses.Select(r=>r.Key));
+        Assert.Single(result.QuotaObservations);
+        Assert.True(a.TryRevokeHistory(A,out _));
+        Assert.Empty(a.Filter(A,history,T+4000).Responses);
+    }
+
+    [Fact]
+    public void Explicit_confirmation_restores_api_equivalent_amount_and_sync_without_changing_official_percent()
+    {
+        using var home = new LiveTestHome();
+        var a = new CodexQuotaAttribution(PathFor(home));
+        long now = T + 3_600_000;
+        var response = new LiveResponse("spend","codex","fixture",null,"gpt-6.1-sol",T+5000,T+6000,
+            0,0,0,2_000_000,0,null,true) { ProviderId = "openai" };
+        var window = new LiveQuotaObservation("codex",300,35,T+18_000_000,now,"plus");
+        var h = new HistoryReadResult([response],[window],0,0,[]);
+        a.Observe(A,now-1000);
+        a.Observe(A,now);
+        var estimator = new KoiDial.QuotaEstimate.QuotaEstimator();
+        (KoiDial.QuotaEstimate.QuotaWindowEstimate Estimate,KoiDial.History.UsageSyncQuota Quota) Read()
+        {
+            var scoped = a.Filter(A,h,now);
+            var row = Assert.Single(estimator.Estimate(scoped.QuotaObservations,scoped.Responses,now,[window]));
+            return (row,KoiDial.History.UsageSyncQuotaData.Capture(A,scoped.Responses,scoped.QuotaObservations)!);
+        }
+        Assert.Equal(0,Read().Estimate.UsedUsd);
+        Assert.True(a.TryConfirmHistory(A,T,now,now,out _));
+        var confirmed = Read();
+        Assert.Equal(20,confirmed.Estimate.UsedUsd,6);
+        Assert.Equal(35,confirmed.Estimate.UsedPercent);
+        Assert.NotNull(confirmed.Estimate.CapUsd);
+        Assert.Single(confirmed.Quota.Spend);
+        Assert.True(a.TryRevokeHistory(A,out _));
+        var revoked = Read();
+        Assert.Equal(0,revoked.Estimate.UsedUsd);
+        Assert.Equal(35,revoked.Estimate.UsedPercent);
+        Assert.Empty(revoked.Quota.Spend);
+    }
+
+    [Fact]
+    public void Clock_rollback_discards_manual_future_interval_and_preserves_revocation_after_reload()
+    {
+        using var home = new LiveTestHome();
+        var path = PathFor(home);
+        var a = new CodexQuotaAttribution(path);
+        a.Observe(A,T+4000);
+        Assert.True(a.TryConfirmHistory(A,T,T+4000,T+4000,out _));
+        a.Observe(B,T+2000);
+        a.Observe(B,T+3000);
+        Assert.False(a.Covers(A,T,T+4000));
+        Assert.True(a.Covers(B,T+2000,T+3000));
+        Assert.Empty(new CodexQuotaAttribution(path).ManualRanges(A,T+4000));
+    }
+
+    [Fact]
     public void Invalid_fingerprint_and_corrupt_file_do_not_attribute_data()
     {
         using var home = new LiveTestHome();

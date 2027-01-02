@@ -146,7 +146,7 @@ public sealed class DailyUsageHistory
         await _reader.ClearHistoryAsync(ct).ConfigureAwait(false);
         await Task.Run(_store.Delete, ct).ConfigureAwait(false);
         var previous = Volatile.Read(ref _snapshot);
-        var empty = DailyUsageSnapshot.Empty(previous?.RetentionDays ?? 0, _nowMs());
+        var empty = DailyUsageSnapshot.Empty(previous?.RetentionDays ?? 0, _nowMs()) with { IndexedToolCalls = [] };
         Volatile.Write(ref _snapshot, empty);
         return empty;
     }

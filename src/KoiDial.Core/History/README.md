@@ -9,6 +9,7 @@
 | 文件 | 入口 | 职责 |
 | --- | --- | --- |
 | `DailyUsageModels.cs` | `DailyUsageRow`、`HistoryFileCursor`、`DailyUsageSnapshot`、`DailyUsageRefreshResult`、`DailyUsageTime` | 持久化模型与刷新结果；`DailyUsageTime` 是本地日换算的唯一入口（`TryLocalDay` / `FormatDay` / `TryParseDay` / `LocalToday`） |
+| `ToolUsage.cs` | `DailyToolUsage`、`ToolUsage.Merge`、`ToolUsage.Breakdown`、`ToolUsage.Csv` | 多设备工具按日、来源、分类、名称统计调用次数和其中子代理发起的次数 |
 | `DailyUsageAggregator.cs` | `DailyUsageAggregator.Aggregate(responses, priceTable?)` | `LiveResponse` → 按本地日 × 来源 × 模型的行；逐响应计算用量、测速与费用 |
 | `DailyUsageMerger.cs` | `DailyUsageMerger.Merge(stored, fresh)`、`MergeRow` | 已存日报表与新扫描结果按请求数合并的旧版兼容 API，当前刷新不再调用 |
 | `DailyUsageRetention.cs` | `Normalize`、`CutoffDay`、`Prune`、`Presets` | 保留期限的归一化、最早保留日与裁剪 |
@@ -153,7 +154,7 @@ var result = await history.RefreshAsync(
 - `Live/HistoryLogReader.cs` 在后台串行处理所有本地读取。`LogDirectory` 监听目录，
   `LogFileReader` 负责文件校验、分块读取、解析和断点。`SessionIndex` 使用 Microsoft.Data.Sqlite。
 - SQLite 的 `files` 保存路径、文件大小、修改时间、创建时间、首尾校验摘要及解析器状态。
-  `events` 保存结构化用量、额度观测及 WorkBuddy 事件。请求键在落盘前转为 SHA-256 摘要。
+  `events` 保存结构化用量、额度观测、WorkBuddy 事件及工具调用（`kind=3`）。请求键和工具调用键在落盘前转为 SHA-256 摘要。
   `dirty` 记录需要重新聚合的本地日期。`daily` 和 `metadata` 保存日报与最后生成的快照。
   同一文件的事件与进度一起提交，文件读取异常回滚到该文件的保存点。取消或数据库写入失败回滚整个事务。
 - 初次打开先把原 JSON 复制到 `usage-history.json.pre-sqlite.bak`，已有备份不会被覆盖。
@@ -174,6 +175,8 @@ var result = await history.RefreshAsync(
   下次刷新可从数据库恢复。不要在应用运行时单独替换 JSON 来恢复数据库。
 - 保留期限按本地日裁剪本机会话事件、观测和日报。放宽期限时，仍在磁盘上的会话
   从头索引。清空并回填在同一事务中完成。两者均不修改原始日志和迁移备份。
+
+工具调用在已有会话解析器中提取。按来源和调用 ID 去重，缺少 ID 时退回消息 ID 和块位置或文件行位置。工具调用按记录时间归属本地日，与模型响应独立。即使当天没有 token 用量，`daily_tools` 也能保留该日明细。刷新后的 `DailyUsageSnapshot.ToolCalls` 从 SQLite 载入，标有 `JsonIgnore`，不写入兼容 JSON。同步开启时，单独把本机每日汇总写到 `tools/device-<id>.json`，用设备 ID、版本号和时间与日报匹配。`IndexedToolCalls` 为 null 表示只读了兼容 JSON，空数组表示完成统计但没有调用。合并结果只用于显示和导出。具体分类和来源见[用量历史](../../../README.md#用量历史)。
 
 日峰值以日期为键持久化到 SQLite 的 daily_peaks 表；升级时从保留事件重建一次，之后只重算受新增、更正、留存裁剪影响的日期。峰值同时保存客户端来源、模型及有明确路由标识的实际供应商（含单来源内分组）；未知供应商不凭模型猜测。旧同步快照不含实际供应商峰值时继续兼容并显示缺失。界面读取每日分组统计即可，不再需要逐条历史响应。价目表版本或计价算法版本变化时，依据仍在 SQLite 中的事件重算历史成本；无法恢复原始事件的旧版导入汇总仍保留旧费用余量。数据库不兼容、文件无法读取以及日志解析损坏都有诊断提示。
 

@@ -76,5 +76,6 @@ public sealed class SyncStatusTests
         Assert.False(State.SameHistory(State with { Devices = [Local] }));
         Assert.False(State.SameHistory(State with { Devices = [Local, Remote with { DeviceName = "new" }] }));
         Assert.False(State.SameHistory(State with { Devices = [Local, Remote with { Rows = new List<DailyUsageRow>() }] }));
+        Assert.False(State.SameHistory(State with { Devices = [Local, Remote with { ToolCalls = [] }] }));
     }
 }

@@ -201,10 +201,11 @@ public sealed class HistoryLogReader : IDisposable
             ct.ThrowIfCancellationRequested();
             var file = item.Cursor;
             known.TryGetValue(file.Path, out var state);
-            // 旧断点只有子会话标记。只补读进入实时范围或仍在追加的子会话，避免升级时重扫历史。
-            if (rebuild || state is { ParserRevision: < SessionIndex.ParserRevision } || (state is { ParentLinkChecked: false, Agent.IsSubagent: true }
-                && file.SourceId is LiveSources.Codex or LiveSources.Dsh
-                && (sinceTicks != 0 || state.File != file)))
+            // 支持工具调用的来源升级后回填一次。仅缺父会话链接时仍沿用按需补读。
+            if (rebuild || state?.ParserRevision < SessionIndex.ParserRevision(file.SourceId)
+                || (state is { ParentLinkChecked: false, Agent.IsSubagent: true }
+                    && file.SourceId is LiveSources.Codex or LiveSources.Dsh
+                    && (sinceTicks != 0 || state.File != file)))
                 state = null;
             if (state?.File != file || state.CreatedTicks != item.CreatedTicks)
                 state = Index.IndexFile(file, item.CreatedTicks, state, reader, ct);

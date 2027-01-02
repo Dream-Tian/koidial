@@ -36,6 +36,7 @@ internal sealed partial class SessionIndex : IDisposable
             if (version > 1) throw new InvalidDataException("不支持的用量索引版本");
             if (version == 0) Initialize(store);
             Execute("CREATE TABLE IF NOT EXISTS daily_peaks (day TEXT PRIMARY KEY, rows_json TEXT NOT NULL)");
+            Execute("CREATE TABLE IF NOT EXISTS daily_tools (day TEXT PRIMARY KEY, rows_json TEXT NOT NULL)");
             ReloadMetadata();
             _dataVersion = Convert.ToInt64(Scalar("PRAGMA data_version"));
         }
@@ -172,15 +173,15 @@ internal sealed partial class SessionIndex : IDisposable
     {
         // 文件消失时保留贡献。只有同路径改写或明确重建时才移除此路径的旧记录。
         Execute("""
-            INSERT OR IGNORE INTO dirty SELECT DISTINCT day FROM events WHERE path=$0 AND kind=0;
-            INSERT OR IGNORE INTO dirty SELECT DISTINCT day FROM events WHERE kind=0 AND id IN
-                (SELECT id FROM events WHERE path=$0 AND kind=0);
+            INSERT OR IGNORE INTO dirty SELECT DISTINCT day FROM events WHERE path=$0 AND kind IN (0,3);
+            INSERT OR IGNORE INTO dirty SELECT DISTINCT day FROM events WHERE (kind,id) IN
+                (SELECT kind,id FROM events WHERE path=$0 AND kind IN (0,3));
             DELETE FROM events WHERE path=$0;
             DELETE FROM files WHERE path=$0;
             """, path);
     }
 
-    internal const int ParserRevision = 1;
+    internal static int ParserRevision(string source) => ToolUsage.Supports(source) ? 2 : 1;
 
     internal LogCheckpoint? IndexFile(HistoryFileCursor file, long created, LogCheckpoint? previous,
         LogFileReader reader, CancellationToken ct)
@@ -188,7 +189,7 @@ internal sealed partial class SessionIndex : IDisposable
         _transaction!.Save("single_file");
         try
         {
-            var next = reader.Read(file, created, previous, this, ct) with { ParserRevision = ParserRevision };
+            var next = reader.Read(file, created, previous, this, ct) with { ParserRevision = ParserRevision(file.SourceId) };
             Execute("INSERT OR REPLACE INTO files VALUES ($0,$1)", file.Path, JsonSerializer.Serialize(next));
             _transaction.Release("single_file");
             Checkpoints()[file.Path] = next;
@@ -212,6 +213,8 @@ internal sealed partial class SessionIndex : IDisposable
 
     internal EventWriter CreateWriter(HistoryFileCursor file, bool resume) =>
         new(this, file, resume, _importedAt > 0 && !Checkpoints().ContainsKey(file.Path));
+
+    private sealed record ToolData(string SourceId, ToolCallKind Kind, string Name, bool IsSubagent);
 
     internal sealed class EventWriter : IDisposable
     {
@@ -269,6 +272,13 @@ internal sealed partial class SessionIndex : IDisposable
                     WHERE EXISTS(SELECT 1 FROM legacy WHERE day=$1)
                     """, safe.Key, day, data);
             }
+        }
+
+        public void AddToolCall(string id, long time, ToolCallKind kind, string name, bool isSubagent)
+        {
+            var data = new ToolData(_file.SourceId, kind, name, isSubagent);
+            var day = Add(3, Identity(_file.SourceId + ":" + id), time, JsonSerializer.Serialize(data));
+            if (day != null && _days.Add(day)) _db.Execute("INSERT OR IGNORE INTO dirty VALUES ($0)", day);
         }
 
         public void AddObservation(LiveQuotaObservation observation)

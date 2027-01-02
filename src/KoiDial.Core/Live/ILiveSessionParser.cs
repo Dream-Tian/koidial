@@ -1,8 +1,10 @@
 namespace KoiDial.Live;
 
-/// <summary>两种会话解析器共用的最小接口，供 Reader 持有和重置。</summary>
+/// <summary>会话解析器共用的最小接口，供 Reader 持有和重置。</summary>
 internal interface ILiveSessionParser
 {
+    ToolCallCollector? Tools { get; set; }
+
     long MalformedLines { get; }
 
     /// <summary>

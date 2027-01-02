@@ -31,7 +31,8 @@ public partial class HistoryWindow : Window
     private const double ChartTooltipWidth = 260;
     private const double ChartTooltipContentWidth = ChartTooltipWidth - 22;
     private const string RefreshButtonTip = "重新检查本机日志和共享文件夹";
-    private const string ExportButtonTip = "导出当前筛选范围的全部用量为 CSV";
+    private string ExportButtonTip => _showTools ? "按日期导出所选设备和来源的工具调用次数" : "导出当前筛选范围的全部用量为 CSV";
+    private bool CanExport => _report != null && (!_showTools || _toolDays.Any(r => _toolFilter == null || r.Kind == _toolFilter));
 
     private string _rangeKey = DailyUsageRanges.DefaultKey;
     private string _sourceKey = "all";
@@ -376,7 +377,7 @@ public partial class HistoryWindow : Window
         _loadError = null;
         RefreshHistoryButton.IsEnabled = false;
         RefreshHistoryButton.Content = "刷新中…";
-        ExportButton.IsEnabled = _report is not null;
+        ExportButton.IsEnabled = CanExport;
         if (_report is null)
         {
             ChartEmptyText.IsVisible = true;
@@ -421,7 +422,7 @@ public partial class HistoryWindow : Window
                 _loading = false;
                 RefreshHistoryButton.IsEnabled = true;
                 RefreshHistoryButton.Content = "刷新";
-                ExportButton.IsEnabled = _report is not null;
+                ExportButton.IsEnabled = CanExport;
             }
         }
     }
@@ -451,11 +452,16 @@ public partial class HistoryWindow : Window
         if (!unchanged || _report is null || _reportDate != DateOnly.FromDateTime(DateTime.Today))
             UpdateReport();
         else if (!sameNote) RenderAll();
-        ExportButton.IsEnabled = _report is not null;
+        ExportButton.IsEnabled = CanExport;
     }
 
-    private void RebuildIndex() =>
-        _index = new DailyUsageIndex(UsageSyncRows.Select(_deviceSnapshots, _deviceKey));
+    private void RebuildIndex()
+    {
+        var selected = _deviceSnapshots.Where(device => _deviceKey == UsageSyncRows.AllDevices
+            || string.Equals(device.DeviceId, _deviceKey, StringComparison.OrdinalIgnoreCase)).ToArray();
+        _index = new DailyUsageIndex(UsageSyncRows.Select(selected));
+        SetToolDevices(selected);
+    }
 
     private void UpdateReport()
     {
@@ -465,6 +471,14 @@ public partial class HistoryWindow : Window
         _hasPrevious = range.PrevStart is not null && range.PrevEnd is not null;
         _rangeStartDate = _rangeKey == "all" ? _index.FirstDay ?? range.End : range.Start;
         _rangeEndDate = range.End;
+        _toolDays = _deviceToolDays.Where(row =>
+            (_rangeKey == "all" || row.Day >= range.Start) && row.Day <= range.End
+            && (SourceFilter == null || row.SourceId == SourceFilter)).ToArray();
+        if (_rangeKey == "all" && _toolDays.Count > 0)
+        {
+            var first = _toolDays.Min(r => r.Day);
+            if (first < _rangeStartDate) _rangeStartDate = first;
+        }
         _report = _index.Report(_rangeStartDate, _rangeEndDate, SourceFilter);
         _previousReport = range.PrevStart is { } start && range.PrevEnd is { } end
             ? _index.Report(start, end, SourceFilter) : null;
@@ -480,10 +494,13 @@ public partial class HistoryWindow : Window
             ChartEmptyText.Text = $"读取会话记录失败：{_loadError}";
             ChartLegend.Children.Clear();
             HistoryChartCanvas.Children.Clear();
+            ClearChartHover();
+            _chartStep = 0;
             ToolTip.SetTip(RefreshHistoryButton, $"刷新失败：{_loadError}");
             _sourceBreakdown = [];
             _providerBreakdown = [];
             _modelBreakdown = [];
+            _toolDays = [];
             RenderBreakdownTable();
             return;
         }
@@ -662,17 +679,25 @@ public partial class HistoryWindow : Window
             return;
         }
 
+        if (tag == "calls")
+        {
+            _showTools = true;
+            RenderBreakdownTable();
+            return;
+        }
+
         var dimension = tag switch
         {
             "model" => UsageBreakdownDimension.Model,
             "provider" => UsageBreakdownDimension.Provider,
             _ => UsageBreakdownDimension.Source
         };
-        if (dimension == _breakdownDimension)
+        if (!_showTools && dimension == _breakdownDimension)
         {
             return;
         }
 
+        _showTools = false;
         _breakdownDimension = dimension;
         RenderBreakdownTable();
     }
@@ -701,9 +726,9 @@ public partial class HistoryWindow : Window
 
     private void RenderBreakdownTable()
     {
-        var sources = _breakdownDimension == UsageBreakdownDimension.Source;
-        var providers = _breakdownDimension == UsageBreakdownDimension.Provider;
-        var models = _breakdownDimension == UsageBreakdownDimension.Model;
+        var sources = !_showTools && _breakdownDimension == UsageBreakdownDimension.Source;
+        var providers = !_showTools && _breakdownDimension == UsageBreakdownDimension.Provider;
+        var models = !_showTools && _breakdownDimension == UsageBreakdownDimension.Model;
         SourceTableCountText.Text = _sourceBreakdown.Count.ToString();
         ProviderTableCountText.Text = _providerBreakdown.Count.ToString();
         ModelTableCountText.Text = _modelBreakdown.Count.ToString();
@@ -717,6 +742,8 @@ public partial class HistoryWindow : Window
         UpdateBreakdownSortHeaders();
 
         BreakdownRowsPanel.Children.Clear();
+        RenderToolTab();
+        if (_showTools) return;
         var source = sources ? _sourceBreakdown : providers ? _providerBreakdown : _modelBreakdown;
         var rows = UsageBreakdowns.Sort(source, _breakdownSortColumn, _breakdownSortDescending);
         BreakdownEmptyText.IsVisible = rows.Count == 0;
@@ -887,8 +914,7 @@ public partial class HistoryWindow : Window
     private void DrawChart()
     {
         HistoryChartCanvas.Children.Clear();
-        HistoryChartOverlay.Children.Clear();
-        _hoveredDayIndex = -1;
+        ClearChartHover();
         _chartStep = 0;
         var width = HistoryChartCanvas.Bounds.Width;
         var height = HistoryChartCanvas.Bounds.Height;
@@ -1105,14 +1131,15 @@ public partial class HistoryWindow : Window
 
     private void ClearChartHover()
     {
-        if (_hoveredDayIndex < 0 && HistoryChartOverlay.Children.Count == 0) return;
         _hoveredDayIndex = -1;
         HistoryChartOverlay.Children.Clear();
+        ChartTooltipLayer.Children.Clear();
     }
 
     private void DrawChartHover(int index)
     {
         HistoryChartOverlay.Children.Clear();
+        ChartTooltipLayer.Children.Clear();
         if (index < 0 || index >= _days.Count || _chartStep <= 0 || _chartPlotWidth <= 0) return;
 
         var day = _days[index];
@@ -1164,10 +1191,16 @@ public partial class HistoryWindow : Window
         }
 
         tipLeft = Math.Clamp(tipLeft, 4, Math.Max(4, _chartWidth - ChartTooltipWidth - 4));
-        Canvas.SetLeft(tooltip, tipLeft);
+        // 先接入可视树，再用实际字体测量。图表较矮时让卡片向上下展开。
+        if (HistoryChartCanvas.TranslatePoint(default, ChartTooltipLayer) is not { } origin) return;
+        ChartTooltipLayer.Children.Add(tooltip);
         tooltip.Measure(Size.Infinity);
-        Canvas.SetTop(tooltip, Math.Clamp(top + 4, 0, Math.Max(0, _chartHeight - tooltip.DesiredSize.Height - 4)));
-        HistoryChartOverlay.Children.Add(tooltip);
+        var height = tooltip.DesiredSize.Height;
+        var tipTop = origin.Y + Math.Min(top + 4, (_chartHeight - height) / 2);
+        if (height > _chartHeight && HistoryChartCard.TranslatePoint(default, ChartTooltipLayer) is { } card)
+            tipTop = card.Y + (HistoryChartCard.Bounds.Height - height) / 2;
+        Canvas.SetLeft(tooltip, origin.X + tipLeft);
+        Canvas.SetTop(tooltip, Math.Clamp(tipTop, 8, Math.Max(8, ClientSize.Height - height - 8)));
     }
 
     private Border CreateChartTooltip(DailyUsageDay day)
@@ -1202,8 +1235,7 @@ public partial class HistoryWindow : Window
             content.Children.Add(CreateTooltipRow("费用（API 等值）",
                 FormatCost(day.Totals.CostMicroUsd, day.Totals.PricedRequests, day.Totals.UnpricedRequests)));
 
-            // 小窗口只保留关键指标；放大后追加模型占比 / 各来源费用，避免提示被画布裁掉。
-            if (!compact && _chartMetric == "output" && day.Totals.OutputTokens > 0)
+            if (_chartMetric == "output" && day.Totals.OutputTokens > 0)
             {
                 var models = _index.TopOutputModels(day.Day, SourceFilter);
                 AddSection(models.Count == 3 ? "模型输出占比 · 前三" : "模型输出占比");
@@ -1212,7 +1244,7 @@ public partial class HistoryWindow : Window
                     content.Children.Add(CreateModelOutputRow(model, FormatCount(tokens), share));
                 }
             }
-            else if (!compact && _chartMetric == "cost" && _sourceKey == "all" && day.Sources.Count > 1)
+            else if (_chartMetric == "cost" && _sourceKey == "all" && day.Sources.Count > 1)
             {
                 var activeSources = _chartSourceIds.Where(id => SourceTotals(day, id).Requests > 0).ToList();
                 AddSection("各来源费用");
@@ -1240,7 +1272,8 @@ public partial class HistoryWindow : Window
         {
             Width = ChartTooltipWidth,
             Padding = compact ? new Thickness(8, 4) : new Thickness(10, 8),
-            Background = Brush("AppPanelBrush"),
+            Background = Brush("AppBackgroundBrush"),
+            BoxShadow = new BoxShadows(new BoxShadow { OffsetY = 3, Blur = 10, Color = Color.FromArgb(38, 0, 0, 0) }),
             BorderBrush = Brush("AppBorderBrush"),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(8),
@@ -1494,12 +1527,8 @@ public partial class HistoryWindow : Window
         ResetExportButtonFeedback();
         try
         {
-            var report = _report;
-            if (report is null)
-            {
-                return;
-            }
-
+            if (!CanExport) return;
+            var calls = _showTools ? SelectedToolDays() : null;
             var exportRows = UsageSyncRows.Select(_deviceSnapshots, _deviceKey);
             var from = _rangeStartDate; var to = _rangeEndDate; var sourceFilter = SourceFilter;
             var dimension = _breakdownDimension switch
@@ -1508,10 +1537,11 @@ public partial class HistoryWindow : Window
                 UsageBreakdownDimension.Model => CsvUsageDimension.Model,
                 _ => CsvUsageDimension.Source
             };
+            var label = calls is null ? dimension.ToString().ToLowerInvariant() : "tools";
             var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
-                Title = "导出用量历史",
-                SuggestedFileName = $"koidial-{dimension.ToString().ToLowerInvariant()}-{DateTime.Now:yyyyMMdd}.csv",
+                Title = calls is null ? "导出用量历史" : "导出工具调用",
+                SuggestedFileName = $"koidial-{label}-{DateTime.Now:yyyyMMdd}.csv",
                 DefaultExtension = "csv",
                 FileTypeChoices = new[]
                 {
@@ -1528,14 +1558,15 @@ public partial class HistoryWindow : Window
             ExportButton.Content = "导出中…";
 
             // CSV 与界面卡片共用同一个 DailyUsageReport，避免两处口径不一致。
-            var csv = DailyUsageCsv.Build(exportRows, from, to, dimension, sourceFilter);
+            var csv = calls is null ? DailyUsageCsv.Build(exportRows, from, to, dimension, sourceFilter)
+                : ToolUsage.Csv(calls);
             await using (var stream = await file.OpenWriteAsync())
             await using (var writer = new StreamWriter(stream, new UTF8Encoding(true)))
             {
                 await writer.WriteAsync(csv);
             }
 
-            ToolTip.SetTip(ExportButton, "已按当前工具 / 供应商 / 模型维度导出 CSV");
+            ToolTip.SetTip(ExportButton, calls is null ? "已按当前维度导出 CSV" : "已导出工具调用 CSV");
             ExportButton.Classes.Set("feedback-busy", false);
             ExportButton.Classes.Set("feedback-success", true);
             ExportButton.Content = "已导出 ✓";
@@ -1554,10 +1585,7 @@ public partial class HistoryWindow : Window
         }
         finally
         {
-            if (_report is not null)
-            {
-                ExportButton.IsEnabled = true;
-            }
+            ExportButton.IsEnabled = CanExport;
         }
     }
 

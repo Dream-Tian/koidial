@@ -42,6 +42,7 @@ internal sealed class ClaudeSessionParser : ILiveSessionParser
         Reset();
     }
 
+    public ToolCallCollector? Tools { get; set; }
     public long MalformedLines { get; private set; }
     public bool UpsertsResponses => true;
     internal string? Project => _project;
@@ -293,6 +294,7 @@ internal sealed class ClaudeSessionParser : ILiveSessionParser
                 ?? LiveJson.String(root, "uuid");
         }
 
+        Tools?.Blocks(message, ts, _isSubagent, baseKey);
         if (baseKey is null) return;
         var key = _qoder ? "qodercli:" + baseKey : "claude:" + baseKey;
 

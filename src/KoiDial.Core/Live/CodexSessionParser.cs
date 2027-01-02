@@ -42,6 +42,7 @@ internal sealed class CodexSessionParser : ILiveSessionParser
         Reset();
     }
 
+    public ToolCallCollector? Tools { get; set; }
     public long MalformedLines { get; private set; }
 
     public void Reset()
@@ -225,9 +226,11 @@ internal sealed class CodexSessionParser : ILiveSessionParser
                 ApplyTurnContext(payload);
                 break;
             case "response_item":
+                Tools?.CodexResponse(payload, ts, _isSubagent);
                 ApplyResponseItem(payload, ts);
                 break;
             case "event_msg":
+                Tools?.CodexEvent(payload, ts, _isSubagent);
                 ApplyEventMsg(payload, ts, emit);
                 break;
             case "token_usage_record":

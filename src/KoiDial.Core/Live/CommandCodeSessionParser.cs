@@ -27,6 +27,7 @@ internal sealed class CommandCodeSessionParser : ILiveSessionParser
 
     public CommandCodeSessionParser(string agentId, Func<string, bool> claimKey) => _agentId = agentId;
 
+    public ToolCallCollector? Tools { get; set; }
     public long MalformedLines { get; private set; }
     public bool UpsertsResponses => true;
 
@@ -204,6 +205,7 @@ internal sealed class CommandCodeSessionParser : ILiveSessionParser
 
     private void ApplyAssistant(JsonElement root, JsonElement message, string id, long ts, Action<LiveResponse> emit)
     {
+        Tools?.Blocks(message, ts, false, id);
         var key = "commandcode:" + id + ":" + ts;
         var start = _pendingStartMs;
         _pendingStartMs = null;

@@ -39,6 +39,7 @@ internal sealed class GeminiSessionParser : ILiveSessionParser
         _isSubagent = _pathIsSubagent;
     }
 
+    public ToolCallCollector? Tools { get; set; }
     public long MalformedLines { get; private set; }
     public bool UpsertsResponses => true;
 
@@ -388,8 +389,6 @@ internal sealed class GeminiSessionParser : ILiveSessionParser
             }
         }
 
-        if (fromCheckpoint) return;
-
         if (LiveJson.TryArray(record, "toolCalls", out var toolCalls))
         {
             var newCalls = new List<(string Id, string? Name, string? Status, long? Time)>();
@@ -398,11 +397,14 @@ internal sealed class GeminiSessionParser : ILiveSessionParser
                 if (call.ValueKind != JsonValueKind.Object) continue;
                 var callId = LiveJson.String(call, "id");
                 if (callId is null || _seenToolCalls.Contains(callId)) continue;
-                RecordSeen(callId);
                 long? callTime = call.TryGetProperty("timestamp", out var callStamp)
                     && LiveJson.TryTimestamp(callStamp, out var parsed)
                     ? parsed
                     : null;
+                Tools?.Call(call, callTime ?? ts, _isSubagent);
+                // 历史快照也可能是此调用的唯一记录，但不能重放工具的实时状态。
+                if (fromCheckpoint) continue;
+                RecordSeen(callId);
                 newCalls.Add((callId, LiveJson.String(call, "name"), LiveJson.String(call, "status"), callTime));
             }
 
